@@ -13,10 +13,6 @@ export default defineConfig({
         replacement: path.resolve(ROOT_DIR, 'src/lipsync.ts'),
       },
       {
-        find: 'banana-live2d-player/rig',
-        replacement: path.resolve(ROOT_DIR, 'src/rig.ts'),
-      },
-      {
         find: 'banana-live2d-player/tracking',
         replacement: path.resolve(ROOT_DIR, 'src/tracking.ts'),
       },

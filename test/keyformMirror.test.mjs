@@ -8,7 +8,7 @@ import {
   evalKeyformsRotationInto,
 } from '../src/engine/keyforms.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 
 const rigRaw = () => createSyntheticRigRaw();
 const byId = (list, id) => list.find((d) => d.id === id);
@@ -149,8 +149,7 @@ test('mirroring mistakes are reported with the reason', () => {
     [-30, 0, 30],
   ];
   ear.keyforms.mirror = true;
-  const r = checkRig(raw);
-  const text = r.errors.map((e) => `${e.path}: ${e.message}`).join('\n');
+  const text = rigErrors(raw);
   assert.match(
     text,
     /eye_L\).*Unknown keys "lattice", "keyforms", "control".*its shape comes from mirrorOf/

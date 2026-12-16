@@ -8,49 +8,12 @@
  * 4. One-Euro Adaptive Low-Pass Filter (gold-standard jitter-free zero-lag face tracking)
  */
 
-export interface Vec2 {
-  x: number;
-  y: number;
-}
-
-/** Bernstein cubic basis polynomials B_0..B_3(t) */
-function bernstein3(t: number): [number, number, number, number] {
-  const s = 1 - t;
-  const s2 = s * s;
-  const t2 = t * t;
-  return [s2 * s, 3 * s2 * t, 3 * s * t2, t2 * t];
-}
-
 /**
- * Evaluates a 4x4 Cubic Bezier Warp Deformer (16 control-point delta offsets in pixels)
- * at normalized local ArtMesh coordinates (u, v) in [0, 1]^2.
+ * Evaluates a 4x4 Cubic Bezier Warp Deformer (16 control-point delta offsets in pixels, row-major
+ * j*4 + i) at normalized local ArtMesh coordinates (u, v) in [0, 1]^2, writing [dx, dy] into a
+ * preallocated output buffer.
  *
  * V'(u, v) = V(u, v) + sum_{i=0..3} sum_{j=0..3} B_i(u) * B_j(v) * dP_{j,i}
- */
-export function evalCubicWarpDelta(
-  u: number,
-  v: number,
-  gridDx: Float32Array | number[], // length 16 (row-major 4x4: j*4 + i)
-  gridDy: Float32Array | number[] // length 16
-): [number, number] {
-  const bu = bernstein3(u);
-  const bv = bernstein3(v);
-  let dx = 0;
-  let dy = 0;
-  for (let j = 0; j < 4; j++) {
-    const wj = bv[j];
-    const row = j * 4;
-    for (let i = 0; i < 4; i++) {
-      const w = wj * bu[i];
-      dx += w * gridDx[row + i];
-      dy += w * gridDy[row + i];
-    }
-  }
-  return [dx, dy];
-}
-
-/**
- * Zero-GC variant of evalCubicWarpDelta that writes [dx, dy] into a preallocated output buffer.
  */
 export function evalCubicWarpDeltaInto(
   u: number,

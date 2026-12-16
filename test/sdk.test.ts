@@ -32,7 +32,6 @@ import {
   createDefaultTrackingConfig,
   mergeTrackingConfig,
 } from '../src/tracking.ts';
-import { HEAD_9_AXIS_POSE_KEYS, checkRig, createHead9AxisDeformerState } from '../src/rig.ts';
 import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 
 function createMinimalRig(): RigManifest {
@@ -277,12 +276,12 @@ describe('core physics & mouth helpers', () => {
     expect(selectTailSpine(spines, -1).dirX).toBeGreaterThan(0);
   });
 
-  it('exposes rig subpath, tracking config helpers, and CuteRigPlayer externalForce', async () => {
-    const check = checkRig(createSyntheticRigRaw());
-    expect(check.ok).toBe(true);
-    expect(check.errors).toEqual([]);
-    expect(HEAD_9_AXIS_POSE_KEYS.length).toBe(9);
-    expect(typeof createHead9AxisDeformerState).toBe('function');
+  it('rejects unreadable rigs and exposes tracking config helpers, and CuteRigPlayer externalForce', async () => {
+    const raw = createSyntheticRigRaw();
+    const packId = 'test' as Parameters<typeof parseRigManifest>[1];
+    expect(() => parseRigManifest(raw, packId)).not.toThrow();
+    raw.armSwing = { out: 3 };
+    expect(() => parseRigManifest(raw, packId)).toThrow(/armSwing/);
 
     const baseCfg = createDefaultTrackingConfig({ smoothing: 0.5 });
     expect(baseCfg.smoothing).toBe(0.5);

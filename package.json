@@ -36,10 +36,6 @@
       "types": "./dist/lipsync.d.ts",
       "import": "./dist/lipsync.js"
     },
-    "./rig": {
-      "types": "./dist/rig.d.ts",
-      "import": "./dist/rig.js"
-    },
     "./tracking": {
       "types": "./dist/tracking.d.ts",
       "import": "./dist/tracking.js"

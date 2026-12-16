@@ -63,7 +63,7 @@ export interface PhysicsOutput {
   readonly clamp?: number;
 }
 
-export type PhysicsIntensity = 'none' | 'cloth' | 'jelly' | 'ear';
+type PhysicsIntensity = 'none' | 'cloth' | 'jelly' | 'ear';
 
 export interface PhysicsChainSpec {
   readonly id: string;

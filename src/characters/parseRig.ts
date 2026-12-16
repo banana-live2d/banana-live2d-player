@@ -55,7 +55,7 @@ import {
 } from '../engine/physicsChains.ts';
 
 /** One problem found while reading a rig: where it is and what is wrong. */
-export interface RigIssue {
+interface RigIssue {
   readonly path: string;
   readonly message: string;
 }
@@ -64,7 +64,7 @@ export interface RigIssue {
  * Thrown when a rig section has problems. Lists every problem found in that section at once
  * (each with its field path), so an author can fix them all in one pass.
  */
-export class RigValidationError extends Error {
+class RigValidationError extends Error {
   readonly issues: readonly RigIssue[];
   constructor(issues: readonly RigIssue[]) {
     super(
@@ -222,7 +222,7 @@ function parseFaceTurnShape(raw: unknown): FaceTurnShape | undefined {
   return Object.keys(out).length ? (out as FaceTurnShape) : undefined;
 }
 
-export function isBustTorsoPartId(id: string): boolean {
+function isBustTorsoPartId(id: string): boolean {
   return (
     id === 'body_inner' ||
     id.startsWith('body_') ||
@@ -241,7 +241,7 @@ export function isBustTorsoPartId(id: string): boolean {
  * work. Rigs without any torso layer get null and the feature stays off.
  * `"bust": false` or `null` turns it off explicitly; any other non-object value throws.
  */
-export function resolveRigBust(
+function resolveRigBust(
   raw: unknown,
   schema: 1 | 2,
   canvasWidth: number,
@@ -884,7 +884,7 @@ const PHYSICS_NODE_KEYS = ['length', 'reaction', 'damping', 'stiffness', 'scale'
 const PHYSICS_SIGNAL_SET = new Set<string>(PHYSICS_SIGNALS);
 const PHYSICS_INTENSITIES = new Set(['none', 'cloth', 'jelly', 'ear']);
 /** More segments than this swing the last one too hard; split into chains instead. */
-export const PHYSICS_MAX_NODES = 4;
+const PHYSICS_MAX_NODES = 4;
 
 function parsePhysicsTerm(raw: unknown, field: string, kind: 'angle' | 'move'): PhysicsTerm {
   if (!isRecord(raw))
@@ -1899,77 +1899,6 @@ function headTurnFingerprint(cfg: HeadTurnConfig | null): string {
   ]);
 }
 
-/** Every key a part may have. Anything else is a typo, or a feature this engine does not have. */
-const PART_KEYS: ReadonlySet<string> = new Set([
-  'angleOpacity',
-  'blend',
-  'bounds',
-  'clipBy',
-  'clipInvert',
-  'drape',
-  'followBody',
-  'globeLayer',
-  'grip',
-  'group',
-  'headAnchor',
-  'id',
-  'maskOnly',
-  'ledGlow',
-  'mesh',
-  'meshCols',
-  'meshRows',
-  'name',
-  'nameZh',
-  'opacity',
-  'pivot',
-  'rideHead',
-  'role',
-  'roleAs',
-  'side',
-  'src',
-  'strand',
-  'strandGroup',
-  'visible',
-  'zIndex',
-]);
-
-/** Part keys that older engines read and older rigs still carry; they do nothing now. */
-const LEGACY_PART_KEYS: ReadonlySet<string> = new Set([
-  'lidLineY',
-  'rootLockY',
-  'tipSwing',
-  'torsoPinY',
-]);
-
-export interface UnknownPartKey extends RigIssue {
-  /** A key from an older engine, as opposed to a typo or a newer feature. */
-  readonly legacy: boolean;
-}
-
-/**
- * Part keys this engine does not read. Loading ignores them, so a rig made for another engine version still opens;
- * checkRig reports them to whoever is editing the rig.
- */
-export function unknownPartKeys(raw: unknown): UnknownPartKey[] {
-  if (!isRecord(raw) || !Array.isArray(raw.parts)) return [];
-  return raw.parts.flatMap((entry: unknown, idx) => {
-    if (!isRecord(entry)) return [];
-    const id = typeof entry.id === 'string' ? entry.id : '?';
-    return Object.keys(entry)
-      .filter((key) => !PART_KEYS.has(key))
-      .map((key) => {
-        const legacy = LEGACY_PART_KEYS.has(key);
-        return {
-          path: `parts[${idx}] (${id}).${key}`,
-          message: legacy
-            ? `"${key}" comes from an older engine and is ignored; it can be removed`
-            : `unknown key "${key}": a typo, or a feature this engine version does not have`,
-          legacy,
-        };
-      });
-  });
-}
-
 /** One part's share of the rig's hash: whatever about it changes what is drawn. */
 function partFingerprint(p: Live2DPartMeta): string {
   return `${p.id}:${p.group}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}${p.clipInvert ? ':inv' : ''}${p.maskOnly ? ':maskonly' : ''}${p.ledGlow !== undefined ? `:led(${p.ledGlow ? 1 : 0})` : ''}${p.blend ? `:${p.blend}` : ''}${p.roleAs ? `:as(${p.roleAs})` : ''}${p.grip ? `:${p.grip.part}@${p.grip.at.join(',')}` : ''}${p.angleOpacity ? `:ao(${JSON.stringify(p.angleOpacity)})` : ''}${p.role ? `:r(${p.role})` : ''}${p.side ? `:s(${p.side})` : ''}${p.mesh ? `:m(${p.mesh.hash})` : ''}${p.drape ? `:d(${p.drape.cols}x${p.drape.rows}:${p.drape.amp ?? ''}:${p.drape.weights.reduce((h, w, k) => (h * 31 + Math.round(w * 255) + k) % 1000000007, 7)})` : ''}${p.followBody ? `:fb(${p.followBody})` : ''}${p.headAnchor ? `:ha(${p.headAnchor.kind}@${p.headAnchor.at.join(',')})` : ''}${p.strandGroup ? ':sg' : ''}${p.globeLayer ? `:gl(${p.globeLayer})` : ''}${p.strand ? `:st(${JSON.stringify(p.strand)})` : ''}`;
@@ -2012,7 +1941,7 @@ export function deriveRigCapabilities(
  * A package that was asked for by a moving ref (a branch, say), and the fixed address its files
  * were fetched from.
  */
-export type RemoteRigRebindConfig = Readonly<{
+type RemoteRigRebindConfig = Readonly<{
   owner: string;
   repo: string;
   /** The ref as the package was asked for, e.g. "main". */
@@ -2153,7 +2082,7 @@ function tagOwnPartUrls(
  * so internal engine code never guesses pixel vs normalized units.
  */
 /** Current rig.json data format (see parseRigManifest). */
-export const RIG_FORMAT = 4;
+const RIG_FORMAT = 4;
 
 export function parseRigManifest(
   raw: unknown,

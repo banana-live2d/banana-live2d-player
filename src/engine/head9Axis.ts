@@ -304,39 +304,6 @@ export function interpolateHead9AxisRotation(
   }
 }
 
-/** Bilinear delta of a warp lattice at normalized (u, v) in [0, 1]^2. */
-export function evalLatticeDeltaInto(
-  u: number,
-  v: number,
-  cols: number,
-  rows: number,
-  gridDx: ArrayLike<number>,
-  gridDy: ArrayLike<number>,
-  out: Float32Array
-): void {
-  const fu = u * cols;
-  const fv = v * rows;
-  let i = Math.floor(fu);
-  let j = Math.floor(fv);
-  if (i >= cols) i = cols - 1;
-  if (j >= rows) j = rows - 1;
-  if (i < 0) i = 0;
-  if (j < 0) j = 0;
-  const tu = fu - i;
-  const tv = fv - j;
-  const stride = cols + 1;
-  const k00 = j * stride + i;
-  const k10 = k00 + 1;
-  const k01 = k00 + stride;
-  const k11 = k01 + 1;
-  const w00 = (1 - tu) * (1 - tv);
-  const w10 = tu * (1 - tv);
-  const w01 = (1 - tu) * tv;
-  const w11 = tu * tv;
-  out[0] = gridDx[k00] * w00 + gridDx[k10] * w10 + gridDx[k01] * w01 + gridDx[k11] * w11;
-  out[1] = gridDy[k00] * w00 + gridDy[k10] * w10 + gridDy[k01] * w01 + gridDy[k11] * w11;
-}
-
 /** What a rig says about turning its head (rig.json `head9Axis`). */
 export type HeadTurnConfig = Readonly<{
   version: 1;

@@ -8,7 +8,7 @@
  * between the two across each fade. A side with no fade stays at maxOpacity.
  */
 
-export interface AngleFadeAxis {
+interface AngleFadeAxis {
   readonly minOpacity: number;
   readonly maxOpacity: number;
   readonly fadeInStart?: number;

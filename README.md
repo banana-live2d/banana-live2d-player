@@ -8,11 +8,11 @@ WebGL2 2.5D character player with spring-pendulum physics, lip sync, and face tr
 
 ## Features
 
-- **Lightweight core entry**: `banana-live2d-player` and `banana-live2d-player/rig` have zero third-party imports (`@mediapipe/tasks-vision` and `pinyin-pro` are included as dependencies and lazily loaded only when webcam tracking or Chinese viseme alignment is used).
+- **Lightweight core entry**: `banana-live2d-player` has zero third-party imports (`@mediapipe/tasks-vision` and `pinyin-pro` are included as dependencies and lazily loaded only when webcam tracking or Chinese viseme alignment is used).
 - **WebGL2 2.5D renderer** (`Live2DWebGLRenderer`) with 9-axis head turns, eye/mouth deformation, part visibility/opacity controls, and transparent canvas compositing.
 - **Spring-pendulum physics** (`Live2DPhysicsEngine`) for hair, ears, cloth, eye jelly, automatic breathing, and auto-blink.
 - **Framework-free player** (`CuteRigPlayer` / `createPlayer`) with smooth expression blending, cursor follow, and deterministic `step(dt)` execution for custom loops or headless testing.
-- **Tree-shakeable subpath exports** for core rendering, rig validation/deformer math (`/rig`), lip sync (`/lipsync`), and face/gyro tracking (`/tracking`).
+- **Tree-shakeable subpath exports** for core rendering, lip sync (`/lipsync`), and face/gyro tracking (`/tracking`).
 - **Full TypeScript support** with ESM output and bundled `.d.ts` declarations.
 
 ## Installation
@@ -153,19 +153,6 @@ if (res.ok) {
 ```
 
 Also exports `IPhoneVtsTracker` for iPhone VTube Studio bridge telemetry and pure ARKit/eye/mouth/head mapping helpers.
-
-### 4. Rig Validation & Deformer Math — `banana-live2d-player/rig`
-
-Zero-dependency rig authoring, validation, and 9-axis deformer helpers (`checkRig`, `parseRigManifest`, `RigValidationError`, `HEAD_9_AXIS_POSE_KEYS`, `createHead9AxisDeformerState`, `updateHead9AxisDeformerState`, `mapHead9AxisPointInto`, keyform/control-grid/blend/glue/role utilities):
-
-```ts
-import { checkRig, createHead9AxisDeformerState } from 'banana-live2d-player/rig'
-
-const result = checkRig(rawRigJson)
-if (!result.ok) {
-  console.error(result.errors)
-}
-```
 
 ## API Reference
 

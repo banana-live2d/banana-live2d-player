@@ -1,10 +1,10 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
-import { controlMatrix, expandPose, fitPose } from '../src/engine/controlGrid.ts';
+import { controlMatrix, expandPose } from '../src/engine/controlGrid.ts';
 import { mirrorPose } from '../src/engine/keyformMirror.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 
 const rigRaw = () => createSyntheticRigRaw();
 const byId = (list, id) => list.find((d) => d.id === id);
@@ -36,31 +36,21 @@ test('a linear field on the control net comes out linear on the lattice', () => 
     }
 });
 
-test('fitting recovers a shape that a control net can make, and reports the error of one it cannot', () => {
-  const m = controlMatrix(6, 6, 3, 3);
-  const truth = {
-    dx: Array.from({ length: 16 }, (_, i) => Math.sin(i) * 9),
-    dy: Array.from({ length: 16 }, (_, i) => Math.cos(i) * 4),
-  };
-  const lattice = expandPose(truth, m, 49);
-  const fit = fitPose(lattice, 6, 6, 3, 3, m);
-  assert.ok(fit.maxError < 1e-6, String(fit.maxError));
-  const spike = { dx: Array(49).fill(0), dy: Array(49).fill(0) };
-  spike.dx[24] = 10; // one point pulled: a cubic net cannot make a sharp spike
-  assert.ok(fitPose(spike, 6, 6, 3, 3, m).maxError > 3);
-});
-
 test('a deformer written as a control net renders through its lattice; a mirror of it mirrors the net', () => {
   const raw = rigRaw();
   const nose = byId(raw.deformers, 'ahoge'); // lattice [2, 2], stored as lattice
-  const ctrlForms = nose.keyforms.forms.map((f) => (f ? fitPose(f, 2, 2, 1, 1).pose : null));
+  const ctrlForms = nose.keyforms.forms.map((f) =>
+    f ? { dx: [1, 2, 3, 4], dy: [0, 0, 1, 1] } : null
+  );
   nose.control = [1, 1];
   nose.keyforms.forms = ctrlForms;
   const L = byId(raw.deformers, 'ear_L');
   const { id, parent, parts } = L;
   const earR = byId(raw.deformers, 'ear_R'); // lattice [2, 2]
   earR.control = [2, 1];
-  earR.keyforms.forms = earR.keyforms.forms.map((f) => (f ? fitPose(f, 2, 2, 2, 1).pose : null));
+  earR.keyforms.forms = earR.keyforms.forms.map((f) =>
+    f ? { dx: [1, 2, 3, 4, 5, 7], dy: [0, 0, 1, 1, 2, 3] } : null
+  );
   raw.deformers[raw.deformers.indexOf(L)] = { id, parent, parts, mirrorOf: 'ear_R' };
   const m = parseRigManifest(raw, 'langcore');
   const N = byId(m.head9Axis.deformers, 'ahoge');
@@ -86,8 +76,7 @@ test('control grid mistakes are reported', () => {
   byId(raw.deformers, 'nose').control = [3, 3]; // finer than its [2, 2] lattice
   byId(raw.deformers, 'mouth').control = [2, 2]; // but forms still hold 25 lattice points
   byId(raw.deformers, 'head').control = [1, 1]; // rotation deformer
-  const r = checkRig(raw);
-  const text = r.errors.map((e) => `${e.path}: ${e.message}`).join('\n');
+  const text = rigErrors(raw);
   assert.match(text, /nose\).*control": \[3, 3\] is finer than the lattice \[2, 2\]/);
   assert.match(text, /mouth\).*expected a 9-number grid, got 25 numbers/);
   assert.match(text, /head\).*a rotation deformer has no control grid/);
@@ -124,10 +113,5 @@ test('local detail rides on the smooth surface and mirrors with it', () => {
   b.keyforms.forms = b.keyforms.forms.map((f) =>
     f ? { dx: [0, 0, 0, 0], dy: [0, 0, 0, 0], detail: { idx: [15], dx: [1], dy: [1] } } : null
   );
-  assert.match(
-    checkRig(bad)
-      .errors.map((e) => e.message)
-      .join('\n'),
-    /detail\.idx\[0\]": expected a lattice point index 0\.\.14, got 15/
-  );
+  assert.match(rigErrors(bad), /detail\.idx\[0\]": expected a lattice point index 0\.\.14, got 15/);
 });

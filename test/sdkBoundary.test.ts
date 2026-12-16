@@ -8,7 +8,6 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 const ENTRIES = [
   { name: 'core', file: path.join(REPO_ROOT, 'src/index.ts') },
-  { name: 'rig', file: path.join(REPO_ROOT, 'src/rig.ts') },
   { name: 'lipsync', file: path.join(REPO_ROOT, 'src/lipsync.ts') },
   { name: 'tracking', file: path.join(REPO_ROOT, 'src/tracking.ts') },
 ] as const;

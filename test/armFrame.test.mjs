@@ -2,7 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 import { easeOutward, outwardSwingLimit } from '../src/engine/armFrame.ts';
 
 const rigRaw = () => createSyntheticRigRaw();
@@ -41,15 +41,8 @@ test('armSwing parses with defaults and reports mistakes', () => {
   delete raw.armSwing;
   assert.equal(parseRigManifest(raw, 'langcore').armSwing, null);
   raw.armSwing = { out: 3, keepInFrame: 'yes', wave: 1 };
-  const text = checkRig(raw)
-    .errors.map((e) => `${e.path}: ${e.message}`)
-    .join('\n');
+  const text = rigErrors(raw);
   assert.match(text, /armSwing: unknown key "wave"/);
   raw.armSwing = { out: 3 };
-  assert.match(
-    checkRig(raw)
-      .errors.map((e) => e.message)
-      .join('\n'),
-    /"out": expected 0\.\.1\.2 radians/
-  );
+  assert.match(rigErrors(raw), /"out": expected 0\.\.1\.2 radians/);
 });

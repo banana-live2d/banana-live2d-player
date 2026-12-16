@@ -4,7 +4,7 @@ import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 import { Live2DPhysicsEngine } from '../src/engine/physics.ts';
 import { createDefaultParams } from '../src/types/live2d.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 
 const rigRaw = () => createSyntheticRigRaw();
 const cfg = {
@@ -137,9 +137,7 @@ test('physics rate and chain limit / mix are validated', () => {
   raw.physics.fps = 240;
   raw.physics.chains[0].limit = -1;
   raw.physics.chains[1].mix = 2;
-  const text = checkRig(raw)
-    .errors.map((e) => `${e.path}: ${e.message}`)
-    .join('\n');
+  const text = rigErrors(raw);
   assert.match(text, /"physics.fps": expected 30\.\.120 steps per second, got 240/);
   assert.match(text, /hair_front\)\.limit: expected a positive number, got -1/);
   assert.match(text, /hair_side\)\.mix: expected 0\.\.1, got 2/);

@@ -7,9 +7,9 @@
  */
 
 /** What moves a part when the head turns: the head, the body, or (the jaw's shadow) the neck under the head. */
-export type RoleCarrier = 'head' | 'jawShadow' | 'body';
+type RoleCarrier = 'head' | 'jawShadow' | 'body';
 
-export type RoleFamily =
+type RoleFamily =
   | 'face'
   | 'eye'
   | 'mouth'
@@ -128,10 +128,6 @@ export function isRigRole(value: unknown): value is RigRole {
   return typeof value === 'string' && Object.hasOwn(ROLE_INFO, value);
 }
 
-export function roleInfo(role: RigRole): RoleInfo {
-  return ROLE_INFO[role];
-}
-
 /** The part turns and tilts with the head. */
 export function movesWithHead(role: RigRole): boolean {
   return ROLE_INFO[role].carrier === 'head';
@@ -174,49 +170,6 @@ export function declaredRole(part: RoleDeclaration): ResolvedRole | null {
   }
   if (!isRigRole(part.role)) return null;
   return { role: part.role, side: sideSign(part.side), borrowed: false };
-}
-
-export interface RoleIssue {
-  readonly part: string;
-  readonly level: 'error' | 'note';
-  readonly what: string;
-}
-
-/**
- * Everything wrong with the roles of a rig's parts, in one pass. A missing or unknown role is an
- * error; a paired role without a side is a note (a single centred part of that role is allowed).
- */
-export function checkPartRoles(
-  parts: readonly (RoleDeclaration & { readonly id: string })[]
-): RoleIssue[] {
-  const issues: RoleIssue[] = [];
-  for (const part of parts) {
-    if (part.roleAs !== undefined && !isRigRole(part.roleAs)) {
-      issues.push({
-        part: part.id,
-        level: 'error',
-        what: `unknown roleAs ${JSON.stringify(part.roleAs)}`,
-      });
-      continue;
-    }
-    if (part.roleAs !== undefined) continue;
-    if (part.role === undefined) {
-      issues.push({ part: part.id, level: 'error', what: 'no role' });
-    } else if (!isRigRole(part.role)) {
-      issues.push({
-        part: part.id,
-        level: 'error',
-        what: `unknown role ${JSON.stringify(part.role)}`,
-      });
-    } else if (ROLE_INFO[part.role].paired && part.side === undefined) {
-      issues.push({
-        part: part.id,
-        level: 'note',
-        what: `${part.role} usually has a side (L, R or C)`,
-      });
-    }
-  }
-  return issues;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,16 +385,4 @@ export function authoredOpacity(role: RigRole, raw: unknown): number {
   const shownByParameter =
     role === 'eye_closed' || role === 'eye_starry' || role === 'mouth_tongue_out';
   return shownByParameter && opacity <= 0.001 ? 1 : opacity;
-}
-
-/**
- * Whether the rig's head deformers are expected to carry this part: it has to move with the head,
- * and it must not be something the user pinned on afterwards (ids "prop_user_..." and
- * "badge_user_..."), which the rig knows nothing about.
- */
-export function wantsHeadDeformer(
-  part: RoleDeclaration & { readonly id: string; readonly group?: string }
-): boolean {
-  if (part.id.startsWith('prop_user_') || part.id.startsWith('badge_user_')) return false;
-  return movesWithHead(resolveRole(part).role);
 }

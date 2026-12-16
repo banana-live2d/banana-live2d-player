@@ -96,6 +96,11 @@ export interface UnifiedSkirtBounds {
 }
 // #endregion
 
+// #region Types
+export type PartSide = 'L' | 'R' | 'C';
+export type RigRole = keyof typeof ROLE_INFO;
+// #endregion
+
 // #region Classes
 export declare class CuteRigPlayer {
   readonly renderer: PlayerRendererLike;
@@ -525,7 +530,11 @@ export declare function computeUnifiedSkirtBounds(_: readonly AnchorPartLike[], 
 export declare function createDefaultPhysicsConfig(_?: Partial<PhysicsConfig>): PhysicsConfig;
 export declare function createDefaultRenderOptions(_?: Partial<RenderOptions>): RenderOptions;
 export declare function createPlayer(_: HTMLCanvasElement, _?: CuteRigPlayerOptions): Promise<CuteRigPlayer>;
+export declare function deriveRigCapabilities(_: readonly Live2DPartMeta[], _?: RigBustConfig | null, _?: HeadTurnConfig | null, _?: readonly ExpressionPreset[] | null): RigCapabilities;
+export declare function isRigRole(_: unknown): value is RigRole;
 export declare function loadRigFromUrl(_: string, _?: LoadRigUrlOptions): Promise<ParsedRigManifest>;
+export declare function movesWithHead(_: RigRole): boolean;
+export declare function parseRigManifest(_: unknown, _: CharacterId, _?: ParseRigOptions): ParsedRigManifest;
 export declare function resolveArmAnchor<T extends AnchorPartLike>(_: readonly T[], _: ReadonlyMap<string, T>, _: 'L' | 'R'): T | undefined;
 export declare function resolveCanvasPixelCoords(_: number, _: number, _: CanvasRectLike, _: number, _: number): {
   glX: number;
@@ -533,10 +542,25 @@ export declare function resolveCanvasPixelCoords(_: number, _: number, _: Canvas
 } | null;
 export declare function resolveHeadFinAnchor<T extends AnchorPartLike>(_: readonly T[], _: ReadonlyMap<string, T>, _: 'L' | 'R'): T | undefined;
 export declare function resolveRigAssetUrl(_: string, _: string): string;
+export declare function resolveRole(_: RoleDeclaration & {
+  readonly id: string;
+  readonly group?: string;
+}): ResolvedRole & {
+  readonly named: boolean;
+};
+export declare function roleFromName(_: string, _?: string): {
+  role: RigRole;
+  side: -1 | 0 | 1;
+};
 export declare function selectTailSpine(_: TailSpineSet, _: number): TailSpineMetrics;
 // #endregion
 
 // #region Variables
+export declare const followsGaze: (role: RigRole) => boolean;
+export declare const isEyeRole: (role: RigRole) => boolean;
+export declare const isMouthRole: (role: RigRole) => boolean;
+export declare const Role: { readonly [K in RigRole as Uppercase<K>]: K; };
+export declare const ROLE_NAMES: readonly RigRole[];
 export declare const TONGUE_OPENS_MOUTH: number;
 export declare const TONGUE_STARTS: number;
 // #endregion
@@ -548,6 +572,23 @@ interface Box {
   readonly w: number;
   readonly h: number;
 }
+interface ParseRigOptions {
+  assetBaseUrl?: string;
+  maxParts?: number;
+  maxCanvasDim?: number;
+  cacheTagByRigHash?: boolean;
+  rebindSameRepoFloatingUrls?: RemoteRigRebindConfig;
+}
+interface ResolvedRole {
+  readonly role: RigRole;
+  readonly side: -1 | 0 | 1;
+  readonly borrowed: boolean;
+}
+interface RoleDeclaration {
+  readonly role?: string;
+  readonly side?: PartSide;
+  readonly roleAs?: string;
+}
 // #endregion
 
 // #region Other
@@ -555,42 +596,29 @@ export { BackHairShadow }
 export { CharacterId }
 export { CharacterRenderConfig }
 export { createDefaultParams }
-export { deriveRigCapabilities }
 export { EXPRESSION_PRESETS }
 export { ExpressionPreset }
 export { EyeGazeConfig }
 export { FaceTurnShape }
-export { followsGaze }
 export { HairPhysicsTuning }
 export { haveParamsChanged }
 export { HeadTurnConfig }
-export { isEyeRole }
-export { isMouthRole }
-export { isRigRole }
 export { Live2DPartMeta }
-export { movesWithHead }
 export { PARAM_DEFINITIONS }
 export { ParamDefinition }
 export { ParamGroupId }
 export { ParamId }
 export { ParamValues }
-export { parseRigManifest }
 export { PartAngleFade }
 export { PartDrape }
 export { PartGrip }
 export { PartRect }
-export { PartSide }
 export { PhysicsConfig }
 export { PhysicsExternalForce }
 export { RenderOptions }
-export { resolveRole }
 export { RigBustConfig }
 export { RigCapabilities }
 export { ParsedRigManifest as RigManifest }
-export { RigRole }
-export { Role }
-export { ROLE_NAMES }
-export { roleFromName }
 export { SceneLight }
 export { VOWEL_PRESETS }
 export { VowelPreset }

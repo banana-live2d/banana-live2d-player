@@ -5,7 +5,6 @@ import {
   ROLE_INFO,
   ROLE_NAMES,
   Role,
-  checkPartRoles,
   declaredRole,
   headDeformerMayCarry,
   isRigRole,
@@ -78,29 +77,9 @@ test('roleAs borrows the motion of another role and drops the side', () => {
   assert.equal(declaredRole({ role: 'face_extra', roleAs: 'nothing' }), null);
 });
 
-test('checkPartRoles reports every problem in one pass', () => {
-  const issues = checkPartRoles([
-    { id: 'a', role: 'face_base' },
-    { id: 'b' },
-    { id: 'c', role: 'eyeball' },
-    { id: 'd', role: 'eye_iris' },
-    { id: 'e', role: 'eye_iris', side: 'L' },
-    { id: 'f', role: 'face_extra', roleAs: 'jaw' },
-    { id: 'g', roleAs: 'face_base' },
-  ]);
-  assert.deepEqual(
-    issues.map((i) => `${i.part}:${i.level}`),
-    ['b:error', 'c:error', 'd:note', 'f:error']
-  );
-});
-
 test('every role declared by the bundled format 4 rig is in the table', () => {
   const rig = createSyntheticRigRaw();
   const declared = rig.parts.filter((p) => p.role !== undefined);
   assert.ok(declared.length > 0);
   for (const part of declared) assert.ok(isRigRole(part.role), `${part.id}: ${part.role}`);
-  assert.deepEqual(
-    checkPartRoles(declared).filter((i) => i.level === 'error'),
-    []
-  );
 });

@@ -5,7 +5,6 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     lipsync: 'src/lipsync.ts',
-    rig: 'src/rig.ts',
     tracking: 'src/tracking.ts',
   },
   platform: 'browser',

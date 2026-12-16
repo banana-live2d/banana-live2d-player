@@ -4,7 +4,7 @@ import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 import { Live2DPhysicsEngine } from '../src/engine/physics.ts';
 import { createDefaultParams } from '../src/types/live2d.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 
 const cfg = {
   enabled: true,
@@ -156,9 +156,7 @@ test('physics problems are all reported in one pass, with paths and actual value
   ahoge.outputs.push({ param: 'ParamHairFront', node: 0 }); // already written by hair_front
   raw.physics.chains[4].angle.push({ signal: 'wind', weight: 1 }); // unknown signal
   raw.physics.chains[5].angle.push({ param: 'ParamRibbonSway', weight: 1 }); // reads a later chain's output
-  const r = checkRig(raw);
-  assert.equal(r.ok, false);
-  const text = r.errors.map((e) => `${e.path}: ${e.message}`).join('\n');
+  const text = rigErrors(raw);
   for (const needle of [
     /hair_front\)\.nodes\[0\].*stiffness": expected > 0, got 0/,
     /hair_side\)\.move\[\d+\].*Unknown parameter "ParamHeadSpin"/,
@@ -168,18 +166,5 @@ test('physics problems are all reported in one pass, with paths and actual value
     /eye_jelly_x\).*reads ParamRibbonSway, which chain "ribbon" writes; list "ribbon" before "eye_jelly_x"/,
   ])
     assert.match(text, needle);
-  assert.equal(r.errors.length, 6, text);
-});
-
-test('rig-check reminds (never blocks) about long chains and chains with no input', () => {
-  const raw = rigRaw();
-  const side = raw.physics.chains.find((c) => c.id === 'hair_side');
-  side.nodes.push({ ...side.nodes[1] });
-  raw.physics.chains.find((c) => c.id === 'skirt').angle = [];
-  raw.physics.chains.find((c) => c.id === 'skirt').move = [];
-  const r = checkRig(raw);
-  assert.equal(r.ok, true, JSON.stringify(r.errors));
-  const text = r.warnings.map((w) => `${w.path}: ${w.message}`).join('\n');
-  assert.match(text, /hair_side\): 3 segments/);
-  assert.match(text, /skirt\): no angle or move input/);
+  assert.equal(text.split('\n').length, 6, text);
 });

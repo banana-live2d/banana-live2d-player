@@ -32,7 +32,7 @@ export interface HairKeyforms {
  * as wide as the outline of the dome at that height, so the middle of the fringe moves as one
  * piece and only the edge it turns toward crowds, while the edge it turns from draws in.
  */
-export interface HairDome {
+interface HairDome {
   /** Half-width of the outline at and below the equator, in spans. */
   readonly width: number;
   /** v of the top of the dome and of its widest row. */

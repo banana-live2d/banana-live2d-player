@@ -31,7 +31,7 @@ export interface KeyformPose {
 }
 
 /** Sparse lattice deltas: point indices (row-major on the lattice) and their x / y offsets. */
-export interface KeyformDetail {
+interface KeyformDetail {
   readonly idx: readonly number[];
   readonly dx: readonly number[];
   readonly dy: readonly number[];
@@ -98,7 +98,7 @@ export function keyformCount(keys: readonly (readonly number[])[]): number {
 }
 
 /** Default key index per axis, or -1 when the default is not one of the keys. */
-export function keyformDefaultIndices(kf: Pick<RigKeyforms, 'keys' | 'defaults'>): number[] {
+function keyformDefaultIndices(kf: Pick<RigKeyforms, 'keys' | 'defaults'>): number[] {
   return kf.keys.map((k, a) => k.indexOf(kf.defaults[a]));
 }
 

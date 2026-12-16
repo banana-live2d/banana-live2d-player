@@ -33,7 +33,7 @@ export interface VertexBrush {
 }
 
 /** Raw per-vertex offsets on a custom mesh (sparse: vertex indices and their x / y deltas). */
-export interface VertexOffsets {
+interface VertexOffsets {
   readonly idx: readonly number[];
   readonly dx: readonly number[];
   readonly dy: readonly number[];

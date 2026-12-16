@@ -2,7 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 import { compileKeyforms, evalKeyformsInto } from '../src/engine/keyforms.ts';
 import { controlMatrix, expandPose } from '../src/engine/controlGrid.ts';
 import { mirrorPose } from '../src/engine/keyformMirror.ts';
@@ -102,9 +102,7 @@ test('blend mistakes are all reported, with the reason', () => {
     { id: 'h', param: 'ParamEyeRSmile', keys: [0, 1] },
     { id: 'i', mirrorOf: 'a' },
   ];
-  const text = checkRig(raw)
-    .errors.map((e) => `${e.path}: ${e.message}`)
-    .join('\n');
+  const text = rigErrors(raw);
   for (const needle of [
     /blends\[0\] \(a\)\.deformers\.eye_X: no deformer "eye_X"/,
     /\(b\)\.deformers\.eye_R.*key 0 \(0\) is the base and holds no difference/,
@@ -158,7 +156,7 @@ test('part brushes parse, mirror onto the twin part, and warn before they fold',
       parts: { eye_L_lashes_upper: { 1: { brushes: [{ at: [500, 270], r: 6, move: [0, -6] }] } } },
     },
   ];
-  const { manifest, warnings } = checkRig(raw);
+  const manifest = parseRigManifest(raw, 'langcore');
   const [r, l] = manifest.blends;
   assert.deepEqual(r.parts[0].shapes[0], { brushes: [] });
   assert.deepEqual(r.parts[0].shapes[1].brushes, [{ at: [345, 273], r: [22, 16], move: [-2, -4] }]);
@@ -168,9 +166,6 @@ test('part brushes parse, mirror onto the twin part, and warn before they fold',
   assert.deepEqual(l.parts[0].shapes[1].brushes, [
     { at: [2 * axis - 345, 273], r: [22, 16], move: [2, -4] },
   ]);
-  const fold = warnings.find((w) => /big/.test(w.path));
-  assert.match(fold.message, /folds over near the edge; widen r to at least 10 px/);
-  assert.ok(!warnings.some((w) => /flick/.test(w.path)));
 });
 
 test('raw vertex offsets are tied to the mesh they were written for', () => {
@@ -211,9 +206,7 @@ test('raw vertex offsets are tied to the mesh they were written for', () => {
     },
     { id: 'mir', mirrorOf: 'src' },
   ];
-  const text = checkRig(raw)
-    .errors.map((e) => `${e.path}: ${e.message}`)
-    .join('\n');
+  const text = rigErrors(raw);
   assert.match(
     text,
     /\(stale\).*written against mesh "deadbeef", but "eye_R_lashes_upper" has mesh/

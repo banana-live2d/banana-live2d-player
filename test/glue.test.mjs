@@ -2,7 +2,7 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createSyntheticRigRaw } from './helpers/syntheticRig.ts';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
-import { checkRig } from '../src/characters/rigCheck.ts';
+import { rigErrors } from './helpers/rigErrors.ts';
 import { applyGlues, gluePairs, glueStrengthAt } from '../src/engine/glue.ts';
 
 const rigRaw = () => createSyntheticRigRaw();
@@ -128,9 +128,7 @@ test('glue mistakes are all reported, with the reason', () => {
     { id: 'g', mirrorOf: 'zz' },
     { id: 'h', a: 'ear_R', b: 'face_base', near: 3, glue: true },
   ];
-  const text = checkRig(raw)
-    .errors.map((e) => `${e.path}: ${e.message}`)
-    .join('\n');
+  const text = rigErrors(raw);
   for (const needle of [
     /\(a\): "a": no part "ear_X"/,
     /\(b\): "a" and "b" must be two different parts/,
