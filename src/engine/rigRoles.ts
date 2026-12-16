@@ -23,95 +23,84 @@ type RoleFamily =
 export interface RoleInfo {
   readonly family: RoleFamily;
   readonly carrier: RoleCarrier;
-  /** Comes as a left and a right part, so the rig should say which side each one is. */
-  readonly paired: boolean;
 }
 
-const one = (family: RoleFamily, carrier: RoleCarrier): RoleInfo => ({
-  family,
-  carrier,
-  paired: false,
-});
-const pair = (family: RoleFamily, carrier: RoleCarrier): RoleInfo => ({
-  family,
-  carrier,
-  paired: true,
-});
+const info = (family: RoleFamily, carrier: RoleCarrier): RoleInfo => ({ family, carrier });
 
 export const ROLE_INFO = {
   // Face
-  face_base: one('face', 'head'),
-  face_extra: one('face', 'head'),
-  blush: one('face', 'head'),
-  nose: one('face', 'head'),
-  ear: pair('face', 'head'),
-  brow: pair('face', 'head'),
+  face_base: info('face', 'head'),
+  face_extra: info('face', 'head'),
+  blush: info('face', 'head'),
+  nose: info('face', 'head'),
+  ear: info('face', 'head'),
+  brow: info('face', 'head'),
 
   // Eyes
-  eye_sclera: pair('eye', 'head'),
-  eye_iris: pair('eye', 'head'),
-  eye_pupil: pair('eye', 'head'),
-  eye_highlight_main: pair('eye', 'head'),
-  eye_highlight_sub: pair('eye', 'head'),
-  eye_starry: pair('eye', 'head'),
-  eye_lashes_upper: pair('eye', 'head'),
-  eye_lashes_lower: pair('eye', 'head'),
-  eye_crease: pair('eye', 'head'),
-  eye_closed: pair('eye', 'head'),
-  eye_generic: pair('eye', 'head'),
+  eye_sclera: info('eye', 'head'),
+  eye_iris: info('eye', 'head'),
+  eye_pupil: info('eye', 'head'),
+  eye_highlight_main: info('eye', 'head'),
+  eye_highlight_sub: info('eye', 'head'),
+  eye_starry: info('eye', 'head'),
+  eye_lashes_upper: info('eye', 'head'),
+  eye_lashes_lower: info('eye', 'head'),
+  eye_crease: info('eye', 'head'),
+  eye_closed: info('eye', 'head'),
+  eye_generic: info('eye', 'head'),
 
   // Mouth
-  mouth_closed: one('mouth', 'head'),
-  mouth_pout: one('mouth', 'head'),
-  mouth_cavity: one('mouth', 'head'),
-  mouth_teeth: one('mouth', 'head'),
-  mouth_tongue: one('mouth', 'head'),
-  mouth_tongue_out: one('mouth', 'head'),
-  mouth_generic: one('mouth', 'head'),
+  mouth_closed: info('mouth', 'head'),
+  mouth_pout: info('mouth', 'head'),
+  mouth_cavity: info('mouth', 'head'),
+  mouth_teeth: info('mouth', 'head'),
+  mouth_tongue: info('mouth', 'head'),
+  mouth_tongue_out: info('mouth', 'head'),
+  mouth_generic: info('mouth', 'head'),
 
   // Hair
-  hair_bangs: one('hair', 'head'),
-  hair_side: pair('hair', 'head'),
-  hair_back_strand: one('hair', 'head'),
-  back_hair_warp: one('hair', 'head'),
-  twintail: pair('hair', 'head'),
-  ahoge: one('hair', 'head'),
+  hair_bangs: info('hair', 'head'),
+  hair_side: info('hair', 'head'),
+  hair_back_strand: info('hair', 'head'),
+  back_hair_warp: info('hair', 'head'),
+  twintail: info('hair', 'head'),
+  ahoge: info('hair', 'head'),
 
   // Worn on the head
-  cat_ear: pair('headwear', 'head'),
-  head_fin: pair('headwear', 'head'),
-  maid_headdress: one('headwear', 'head'),
-  butterfly: pair('headwear', 'head'),
-  glasses: one('headwear', 'head'),
+  cat_ear: info('headwear', 'head'),
+  head_fin: info('headwear', 'head'),
+  maid_headdress: info('headwear', 'head'),
+  butterfly: info('headwear', 'head'),
+  glasses: info('headwear', 'head'),
 
   // Torso
-  body_inner: one('torso', 'body'),
-  body_generic: one('torso', 'body'),
-  jacket_torso: one('torso', 'body'),
-  chest_accessory: one('torso', 'body'),
-  neck_shadow: one('torso', 'jawShadow'),
+  body_inner: info('torso', 'body'),
+  body_generic: info('torso', 'body'),
+  jacket_torso: info('torso', 'body'),
+  chest_accessory: info('torso', 'body'),
+  neck_shadow: info('torso', 'jawShadow'),
 
   // Limbs and tail
-  arm_limb: pair('limb', 'body'),
-  lower_body: one('limb', 'body'),
-  whale_tail: one('limb', 'body'),
+  arm_limb: info('limb', 'body'),
+  lower_body: info('limb', 'body'),
+  whale_tail: info('limb', 'body'),
 
   // Cloth and trims
-  skirt_pleated: one('cloth', 'body'),
-  cloth_sway: one('cloth', 'body'),
-  strap: pair('cloth', 'body'),
-  hip_pouch: one('cloth', 'body'),
-  waist_ribbon: one('cloth', 'body'),
-  ribbon: one('cloth', 'body'),
+  skirt_pleated: info('cloth', 'body'),
+  cloth_sway: info('cloth', 'body'),
+  strap: info('cloth', 'body'),
+  hip_pouch: info('cloth', 'body'),
+  waist_ribbon: info('cloth', 'body'),
+  ribbon: info('cloth', 'body'),
 
   // Props
-  prop_head: one('prop', 'head'),
-  prop_hand: one('prop', 'body'),
-  prop_float: one('prop', 'body'),
+  prop_head: info('prop', 'head'),
+  prop_hand: info('prop', 'body'),
+  prop_float: info('prop', 'body'),
 
   // A part that is none of the above: say only whether it belongs to the head or the body.
-  fallback_head: one('prop', 'head'),
-  fallback_body: one('prop', 'body'),
+  fallback_head: info('prop', 'head'),
+  fallback_body: info('prop', 'body'),
 } as const satisfies Record<string, RoleInfo>;
 
 /** A role name as written in rig.json, e.g. "eye_lashes_upper". */

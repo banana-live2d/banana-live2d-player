@@ -144,7 +144,7 @@ export interface Live2DPartMeta {
   /** Declared side: the character's own left (L), right (R) or centre (C). Omitted: from the id. */
   side?: 'L' | 'R' | 'C';
   /**
-   * Custom mesh (canvas px vertices + triangles + hash), usually from scripts/rig-automesh.mjs.
+   * Custom mesh (canvas px vertices + triangles + hash).
    * Without it the part is drawn on a meshCols x meshRows grid over its box.
    */
   mesh?: PartMesh;

@@ -43,7 +43,7 @@ test('mesh mistakes say what is wrong', () => {
   const v = [x, y, x + w, y, x, y + h];
   assert.throws(
     bad({ vertices: v, triangles: [0, 1, 2], hash: 'nope' }),
-    /hash to "[0-9a-f]{8}": regenerate the mesh with scripts\/rig-automesh\.mjs/
+    /hash to "[0-9a-f]{8}": regenerate the mesh in the tool that made the rig/
   );
   assert.throws(
     bad({ vertices: v, triangles: [0, 1, 3], hash: meshHash(v, [0, 1, 3]) }),

@@ -165,7 +165,7 @@ function parsePartMesh(
   const want = meshHash(vertices as number[], triangles as number[]);
   if (hash !== want) {
     throw new Error(
-      `"${label}.hash" is ${JSON.stringify(hash)} but the vertices and triangles hash to "${want}": regenerate the mesh with scripts/rig-automesh.mjs (data written against the old mesh no longer fits)`
+      `"${label}.hash" is ${JSON.stringify(hash)} but the vertices and triangles hash to "${want}": regenerate the mesh in the tool that made the rig (data written against the old mesh no longer fits)`
     );
   }
   return { vertices: vertices as number[], triangles: triangles as number[], hash: want };
@@ -2094,10 +2094,10 @@ export function parseRigManifest(
   }
 
   // Rig data format: 4 = keyform deformers, roles, physics / expressions / visemes as data,
-  // mirroring. Absent = an older rig, read as before. Anything else is from a newer studio.
+  // mirroring. Absent = an older rig, read as before. Anything else is from a newer format.
   if (raw.format !== undefined && raw.format !== RIG_FORMAT) {
     throw new Error(
-      `rig.json "format" is ${JSON.stringify(raw.format)}; this studio reads format ${RIG_FORMAT} (or rigs without "format")`
+      `rig.json "format" is ${JSON.stringify(raw.format)}; this player reads format ${RIG_FORMAT} (or rigs without "format")`
     );
   }
   const schema = raw.schema === 2 ? 2 : 1;

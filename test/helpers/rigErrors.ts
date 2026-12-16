@@ -6,10 +6,9 @@ export function rigErrors(raw: unknown): string {
     parseRigManifest(raw, 'langcore' as Parameters<typeof parseRigManifest>[1]);
     return '';
   } catch (e) {
-    return (e as Error).message
-      .split('\n')
-      .filter((line) => line.startsWith('- '))
-      .map((line) => line.slice(2))
-      .join('\n');
+    const listed = (e as Error).message.split('\n').filter((line) => line.startsWith('- '));
+    // A plain Error lists no problems; '' would read as "the rig loads".
+    if (listed.length === 0) throw e;
+    return listed.map((line) => line.slice(2)).join('\n');
   }
 }

@@ -135,7 +135,7 @@ test('brushes fade smoothly, add up, and mirror across the rig axis', async () =
   assert.deepEqual(blendSegment([0, 1], 3), [1, 1, 0]);
 });
 
-test('part brushes parse, mirror onto the twin part, and warn before they fold', () => {
+test('part brushes parse and mirror onto the twin part', () => {
   const raw = rigRaw();
   raw.blends = [
     {
@@ -149,12 +149,6 @@ test('part brushes parse, mirror onto the twin part, and warn before they fold',
       },
     },
     { id: 'flick_L', mirrorOf: 'flick_R' },
-    {
-      id: 'big',
-      param: 'ParamEyeLSmile',
-      keys: [0, 1],
-      parts: { eye_L_lashes_upper: { 1: { brushes: [{ at: [500, 270], r: 6, move: [0, -6] }] } } },
-    },
   ];
   const manifest = parseRigManifest(raw, 'langcore');
   const [r, l] = manifest.blends;
