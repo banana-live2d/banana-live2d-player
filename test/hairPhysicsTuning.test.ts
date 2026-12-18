@@ -49,7 +49,9 @@ test('higher hair damping and lower impulse keep the tips off the clamp and sett
   const ref = run('none');
   const tuned = run({ damping: 1.6, impulse: 0.75 });
   const peak = (a: number[]) => Math.max(...a.map(Math.abs));
-  assert.ok(peak(ref.side) >= 1.24, 'baseline side tips reach the clamp on a snap turn');
+  // Outputs ease into +-1.25 (softLimit) above a 0.75 knee: a snap turn drives the baseline tips
+  // deep into that soft zone.
+  assert.ok(peak(ref.side) >= 1.05, 'baseline side tips reach the soft limit on a snap turn');
   assert.ok(peak(tuned.side) < 1.0 && peak(tuned.back) < 1.0);
   const swing = (a: number[]) => Math.max(...a.slice(156)) - Math.min(...a.slice(156));
   assert.ok(swing(tuned.side) < swing(ref.side) * 0.5);

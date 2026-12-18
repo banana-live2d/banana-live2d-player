@@ -89,6 +89,23 @@ interface PendulumNodeState {
   prevAngle: number;
 }
 
+/** Output range of a pendulum node. */
+const OUTPUT_LIMIT = 1.25;
+/** Below this the output is the input unchanged; above it, eases into the limit. */
+const SOFT_KNEE = 0.75;
+
+/**
+ * Eases a node output into +-OUTPUT_LIMIT instead of cutting it off: identical up to the knee,
+ * then an exponential approach with matching slope, so a hard swing slows into the end of its
+ * range instead of stopping flat against it (the "hits a wall" look of a plain clamp).
+ */
+export function softLimit(v: number): number {
+  const a = Math.abs(v);
+  if (a <= SOFT_KNEE) return v;
+  const room = OUTPUT_LIMIT - SOFT_KNEE;
+  return Math.sign(v) * (SOFT_KNEE + room * (1 - Math.exp(-(a - SOFT_KNEE) / room)));
+}
+
 export class MultiPendulumChain {
   private nodes: PendulumNodeState[];
   private configs: PendulumNodeConfig[];
@@ -169,13 +186,13 @@ export class MultiPendulumChain {
       parentAccel = parentAccel * 0.45 + segVel * 0.95;
       parentAngle = st.angle * 0.85 + targetAngle * 0.15;
 
-      out[i] = Math.max(-1.25, Math.min(1.25, st.angle * cfg.scale));
+      out[i] = softLimit(st.angle * cfg.scale);
     }
   }
 
   public getOutputs(): number[] {
     return this.nodes.map((n, i) =>
-      Math.max(-1.25, Math.min(1.25, n.angle * this.configs[i].scale))
+      softLimit(n.angle * this.configs[i].scale)
     );
   }
 }
