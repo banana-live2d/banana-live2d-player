@@ -191,9 +191,7 @@ export class MultiPendulumChain {
   }
 
   public getOutputs(): number[] {
-    return this.nodes.map((n, i) =>
-      softLimit(n.angle * this.configs[i].scale)
-    );
+    return this.nodes.map((n, i) => softLimit(n.angle * this.configs[i].scale));
   }
 }
 
