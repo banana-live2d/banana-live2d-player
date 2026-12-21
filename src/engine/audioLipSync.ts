@@ -248,6 +248,7 @@ export function sampleAudioFrame(analysis: AudioLipAnalysis, ms: number): AudioF
   if (
     n === 0 ||
     !Number.isFinite(ms) ||
+    !Number.isFinite(analysis.durationMs) ||
     !Number.isFinite(analysis.hopMs) ||
     analysis.hopMs <= 0 ||
     ms < 0 ||

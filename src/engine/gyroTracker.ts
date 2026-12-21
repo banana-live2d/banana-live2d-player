@@ -78,9 +78,9 @@ function relativeGravityTiltDeg(current: Vec3, origin: Vec3): GyroTiltAngles {
   let rLen = Math.hypot(rx, ry, rz);
   if (rLen < 1e-3) {
     // Origin points nearly along ±X (device resting on its side edge).
-    rx = origin.z;
+    rx = -origin.z;
     ry = 0;
-    rz = -origin.x;
+    rz = origin.x;
     rLen = Math.hypot(rx, ry, rz);
   }
   if (rLen < 1e-6) {
@@ -461,6 +461,8 @@ export class DeviceGyroTracker {
     this.hasReading = false;
     this.originPitch = null;
     this.originRoll = null;
+    this.latestRawPitch = 0;
+    this.latestRawRoll = 0;
     this.targetPitch = 0;
     this.targetRoll = 0;
     this.smoothPitch = 0;
@@ -481,6 +483,8 @@ export class DeviceGyroTracker {
       state.originGravity = state.latestGravity
         ? { ...state.latestGravity }
         : gravityFromEulerDeg(this.latestRawPitch, this.latestRawRoll);
+      this.latestRawPitch = 0;
+      this.latestRawRoll = 0;
       this.targetPitch = 0;
       this.targetRoll = 0;
     } else {
@@ -519,6 +523,10 @@ export class DeviceGyroTracker {
     const state = getGyroRuntimeState(this);
     const currentGravity = gravityFromEulerDeg(pitchDeg, rollDeg);
 
+    this.latestRawPitch = pitchDeg;
+    this.latestRawRoll = rollDeg;
+    state.latestGravity = currentGravity;
+
     if (!this.hasReading) {
       this.hasReading = true;
       if (this.watchdogTimer !== null && typeof window !== 'undefined') {
@@ -530,10 +538,6 @@ export class DeviceGyroTracker {
         return;
       }
     }
-
-    this.latestRawPitch = pitchDeg;
-    this.latestRawRoll = rollDeg;
-    state.latestGravity = currentGravity;
 
     if (this.originPitch === null || this.originRoll === null || state.originGravity === null) {
       this.originPitch = pitchDeg;
@@ -613,6 +617,9 @@ export class DeviceGyroTracker {
           const currentGravity: Vec3 = { x: g.x / mag, y: -g.y / mag, z: g.z / mag };
           const tilt = computeGravityTiltFromAccel(g.x, g.y, g.z);
           if (tilt) {
+            this.latestRawPitch = tilt.pitchDeg;
+            this.latestRawRoll = tilt.rollDeg;
+            state.latestGravity = currentGravity;
             if (!this.hasReading) {
               this.hasReading = true;
               if (this.watchdogTimer !== null && typeof window !== 'undefined') {
@@ -622,9 +629,6 @@ export class DeviceGyroTracker {
               this.onFirstReadingCb?.();
               if (session !== this.sessionSeq || !this.running) return;
             }
-            this.latestRawPitch = tilt.pitchDeg;
-            this.latestRawRoll = tilt.rollDeg;
-            state.latestGravity = currentGravity;
             if (
               this.originPitch === null ||
               this.originRoll === null ||

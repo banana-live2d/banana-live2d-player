@@ -451,6 +451,7 @@ describe('AudioLipSync hardening', () => {
     );
     expect(Number.isFinite(analysis.energy[0])).toBe(true);
     expect(sampleAudioFrame(analysis, Number.NaN).energy).toBe(0);
+    expect(sampleAudioFrame({ ...analysis, durationMs: Number.NaN }, 10).energy).toBe(0);
     expect(sampleAudioFrame({ ...analysis, hopMs: 0 }, 10).energy).toBe(0);
   });
 });
@@ -598,12 +599,17 @@ describe('IPhoneVtsTracker hardening', () => {
         await Promise.resolve();
         expect(probeCount).toBe(probeBefore + 1);
 
-        // Unsubscribe clears connected status so step() reports inactive
+        // Unsubscribe clears connected status and statusSeq so a restarted server epoch is accepted
         es.emit('status', status(true, 20));
         expect(tracker.getStatus().connected).toBe(true);
         tracker.unsubscribe();
         expect(tracker.getStatus().connected).toBe(false);
         expect(tracker.step(createDefaultTrackingConfig()).telemetry.active).toBe(false);
+
+        tracker.subscribe({});
+        const es2 = MockES.instances[MockES.instances.length - 1];
+        es2.emit('status', status(true, 1));
+        expect(tracker.getStatus().connected).toBe(true);
       }
     );
   });
@@ -695,6 +701,40 @@ describe('DeviceGyroTracker hardening', () => {
       expect(Math.abs(afterCross.params.ParamAngleX)).toBeLessThan(1);
       expect(Number.isFinite(tracker.step(Number.NaN).params.ParamAngleX)).toBe(true);
       expect(Number.isFinite(tracker.step(0.016).params.ParamAngleX)).toBe(true);
+      tracker.stop();
+
+      // Side-edge landscape upright (gamma = ±90) matches polarity of adjacent face-up angles (±89.9)
+      for (const [originGamma, nearGamma, movedGamma] of [
+        [90, 89.9, 80],
+        [-90, -89.9, -80],
+      ] as const) {
+        const runPair = async (g0: number, g1: number) => {
+          await tracker.start({ timeoutMs: 5000 });
+          const cb = winListeners.get('deviceorientation')!;
+          cb({ beta: 0, gamma: g0 });
+          cb({ beta: 0, gamma: g1 });
+          const out = tracker.step(0.05).params.ParamAngleX;
+          tracker.stop();
+          return out;
+        };
+        const exact = await runPair(originGamma, movedGamma);
+        const adjacent = await runPair(nearGamma, movedGamma);
+        expect(Math.sign(exact)).toBe(Math.sign(adjacent));
+        expect(Math.abs(exact - adjacent)).toBeLessThan(0.5);
+      }
+
+      // Calling calibrateNeutral() inside onFirstReading locks onto the first reading (not 0, 0)
+      await tracker.start({
+        timeoutMs: 5000,
+        onFirstReading: () => {
+          tracker.calibrateNeutral();
+        },
+      });
+      const onOrient3 = winListeners.get('deviceorientation')!;
+      onOrient3({ beta: 45, gamma: 20 });
+      expect(tracker.step(0.05).params.ParamAngleX).toBe(0);
+      onOrient3({ beta: 0, gamma: 0 });
+      expect(Math.abs(tracker.step(0.05).params.ParamAngleX)).toBeGreaterThan(1);
       tracker.stop();
     } finally {
       globalThis.window = prevWin;
