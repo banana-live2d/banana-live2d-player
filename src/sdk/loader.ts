@@ -61,6 +61,16 @@ export function resolveRigAssetUrl(src: string, rigUrl: string): string {
   return `${dir}${cleanSrc}`;
 }
 
+function createAbortError(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  if (typeof DOMException === 'function') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * Fetches, parses, and validates a `rig.json` manifest from a URL and resolves
  * each part's `src` relative to `rigUrl` (or via a custom `resolveAssetUrl` hook).
@@ -73,11 +83,18 @@ export async function loadRigFromUrl(
   if (typeof fetchImpl !== 'function') {
     throw new Error('fetch is not available; pass options.fetch in non-browser environments.');
   }
-  const response = await fetchImpl(rigUrl, { signal: options?.signal });
+  const signal = options?.signal;
+  const response = await fetchImpl(rigUrl, { signal });
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   if (!response.ok) {
     throw new Error(`Failed to fetch rig manifest (${response.status}): ${rigUrl}`);
   }
   const raw = (await response.json()) as unknown;
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const manifest = parseRigManifest(raw, (options?.characterId ?? rigUrl) as CharacterId);
   const resolver = options?.resolveAssetUrl;
   const resolvedParts: Live2DPartMeta[] = manifest.parts.map((part) => ({

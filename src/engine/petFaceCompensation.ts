@@ -31,7 +31,12 @@ export interface EyeGazeOutput {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
   return Math.max(lo, Math.min(hi, v));
+}
+
+function finiteOr(v: number | undefined, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -65,14 +70,24 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
   // rawGazeX is positive when the user looks toward their anatomical right (screen right);
   // ParamEyeBallX > 0 moves the avatar's pupils toward screen right.
   const gazeXSign = input.mirror ? 1 : -1;
-  const eyeSens = input.eyeSensitivity;
+  const eyeSens = finiteOr(input.eyeSensitivity, 1);
+  const blinkL = finiteOr(input.blinkL, 0);
+  const blinkR = finiteOr(input.blinkR, 0);
+  const wideL = finiteOr(input.wideL, 0);
+  const wideR = finiteOr(input.wideR, 0);
+  const lookOutL = finiteOr(input.lookOutL, 0);
+  const lookInL = finiteOr(input.lookInL, 0);
+  const lookOutR = finiteOr(input.lookOutR, 0);
+  const lookInR = finiteOr(input.lookInR, 0);
+  const lookUp = finiteOr(input.lookUp, 0);
+  const lookDown = finiteOr(input.lookDown, 0);
 
-  const rawGazeX = (input.lookOutR - input.lookInR + (input.lookInL - input.lookOutL)) * 0.95;
-  const rawGazeY = (input.lookUp - input.lookDown) * 1.35;
+  const rawGazeX = (lookOutR - lookInR + (lookInL - lookOutL)) * 0.95;
+  const rawGazeY = (lookUp - lookDown) * 1.35;
 
   if (!input.petMode) {
-    const rawEyeOpenL = clamp(1 - input.blinkL * 1.38 * eyeSens + input.wideL * 0.42, 0, 1.25);
-    const rawEyeOpenR = clamp(1 - input.blinkR * 1.38 * eyeSens + input.wideR * 0.42, 0, 1.25);
+    const rawEyeOpenL = clamp(1 - blinkL * 1.38 * eyeSens + wideL * 0.42, 0, 1.25);
+    const rawEyeOpenR = clamp(1 - blinkR * 1.38 * eyeSens + wideR * 0.42, 0, 1.25);
     return {
       eyeLOpen: input.mirror ? rawEyeOpenR : rawEyeOpenL,
       eyeROpen: input.mirror ? rawEyeOpenL : rawEyeOpenR,
@@ -84,8 +99,8 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
   }
 
   // Pet mode: per-eye lookDown & calibration floor so asymmetric camera angle doesn't skew L vs R
-  const lookDownL = input.lookDownL ?? input.lookDown;
-  const lookDownR = input.lookDownR ?? input.lookDown;
+  const lookDownL = finiteOr(input.lookDownL, lookDown);
+  const lookDownR = finiteOr(input.lookDownR, lookDown);
   const calBlinkL = clamp(input.calibrationBlinkL ?? input.calibrationBlink ?? 0, 0, 0.28);
   const calBlinkR = clamp(input.calibrationBlinkR ?? input.calibrationBlink ?? 0, 0, 0.28);
 
@@ -93,8 +108,8 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
   const blinkFloorR = clamp(0.16 + lookDownR * 0.2 + calBlinkR * 0.35, 0.16, 0.36);
   const blinkCeil = 0.58;
 
-  let adjBlinkL = remapDeadzone(input.blinkL, blinkFloorL, blinkCeil);
-  let adjBlinkR = remapDeadzone(input.blinkR, blinkFloorR, blinkCeil);
+  let adjBlinkL = remapDeadzone(blinkL, blinkFloorL, blinkCeil);
+  let adjBlinkR = remapDeadzone(blinkR, blinkFloorR, blinkCeil);
 
   // Align L/R blink granularity smoothly during normal blinks & open states while preserving winks
   const diff = Math.abs(adjBlinkL - adjBlinkR);
@@ -109,14 +124,18 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
     adjBlinkR = lerp(adjBlinkR, targetBlink, syncStrength);
   }
 
-  const rawEyeOpenL = clamp(1 - adjBlinkL * 1.15 * eyeSens + input.wideL * 0.34, 0, 1.2);
-  const rawEyeOpenR = clamp(1 - adjBlinkR * 1.15 * eyeSens + input.wideR * 0.34, 0, 1.2);
+  const rawEyeOpenL = clamp(1 - adjBlinkL * 1.15 * eyeSens + wideL * 0.34, 0, 1.2);
+  const rawEyeOpenR = clamp(1 - adjBlinkR * 1.15 * eyeSens + wideR * 0.34, 0, 1.2);
 
   // Gaze centering: lift default top-webcam downward pitch unless user explicitly calibrated posture
   const centeredGazeX =
-    input.calibrationGazeX !== undefined ? rawGazeX - input.calibrationGazeX : rawGazeX;
+    input.calibrationGazeX !== undefined && Number.isFinite(input.calibrationGazeX)
+      ? rawGazeX - input.calibrationGazeX
+      : rawGazeX;
   const centeredGazeY =
-    input.calibrationGazeY !== undefined ? rawGazeY - input.calibrationGazeY : rawGazeY + 0.36;
+    input.calibrationGazeY !== undefined && Number.isFinite(input.calibrationGazeY)
+      ? rawGazeY - input.calibrationGazeY
+      : rawGazeY + 0.36;
 
   const gazeX = clamp(
     applySoftDeadzone(clamp(centeredGazeX * 0.85 * eyeSens, -1, 1), 0.24) * gazeXSign,

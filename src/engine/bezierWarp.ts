@@ -187,8 +187,12 @@ export class MultiPendulumChain {
       st.prevAngle = st.angle;
 
       // Coupled restoring force toward parent + inertial lag from parent acceleration
-      const k = (cfg.stiffness * stiffnessMult) / Math.max(0.35, cfg.length);
-      const c = cfg.damping * dampingMult;
+      const rawK = (cfg.stiffness * stiffnessMult) / Math.max(0.35, cfg.length);
+      const maxK = dt > 0 && Number.isFinite(dt) ? 2.0 / (dt * dt) : rawK;
+      const k = Number.isFinite(rawK) ? Math.max(0, Math.min(rawK, maxK)) : 0;
+      const c = Number.isFinite(cfg.damping * dampingMult)
+        ? Math.max(0, cfg.damping * dampingMult)
+        : 0;
       const force = (parentAngle - st.angle) * k + parentAccel * cfg.reaction;
 
       st.vel += force * dt;
@@ -231,20 +235,20 @@ export class OneEuroFilter {
   private dCutoff: number;
 
   constructor(minCutoff = 1.6, beta = 0.06, dCutoff = 1.0) {
-    this.minCutoff = minCutoff;
-    this.beta = beta;
-    this.dCutoff = dCutoff;
+    this.minCutoff = Number.isFinite(minCutoff) ? minCutoff : 1.6;
+    this.beta = Number.isFinite(beta) ? beta : 0.06;
+    this.dCutoff = Number.isFinite(dCutoff) ? dCutoff : 1.0;
   }
 
   private alpha(cutoff: number, dt: number): number {
-    const safeCutoff = Math.max(1e-4, cutoff);
+    const safeCutoff = Math.max(1e-4, Number.isFinite(cutoff) ? cutoff : 1.6);
     const tau = 1 / (2 * Math.PI * safeCutoff);
     return 1 / (1 + tau / Math.max(0.001, dt));
   }
 
   public setParams(minCutoff: number, beta: number): void {
-    this.minCutoff = minCutoff;
-    this.beta = beta;
+    if (Number.isFinite(minCutoff)) this.minCutoff = minCutoff;
+    if (Number.isFinite(beta)) this.beta = beta;
   }
 
   public reset(): void {
@@ -253,8 +257,12 @@ export class OneEuroFilter {
   }
 
   public filter(x: number, dt: number): number {
-    if (this.xPrev === null) {
+    if (!Number.isFinite(x) || !Number.isFinite(dt)) {
+      return this.xPrev ?? 0;
+    }
+    if (this.xPrev === null || !Number.isFinite(this.xPrev) || !Number.isFinite(this.dxPrev)) {
       this.xPrev = x;
+      this.dxPrev = 0;
       return x;
     }
     const dx = (x - this.xPrev) / Math.max(0.001, dt);
@@ -263,6 +271,9 @@ export class OneEuroFilter {
     const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
     const a = this.alpha(cutoff, dt);
     const xHat = a * x + (1 - a) * this.xPrev;
+    if (!Number.isFinite(xHat) || !Number.isFinite(dxHat)) {
+      return this.xPrev;
+    }
     this.xPrev = xHat;
     this.dxPrev = dxHat;
     return xHat;

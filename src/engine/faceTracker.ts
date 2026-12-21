@@ -9,6 +9,7 @@ import { OneEuroFilter } from './bezierWarp.ts';
 import { computeEyeAndGazeParams } from './petFaceCompensation.ts';
 import { fineMouthFromTracking } from './trackingMouth.ts';
 import { computeArkitMouthCheekParams } from './arkitMouthCheek.ts';
+import { wrapAngleDeltaDeg } from './iphoneTracker.ts';
 
 interface CalibrationOffsets {
   yaw: number;
@@ -42,6 +43,22 @@ function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
   const clamped = Math.max(lo, Math.min(hi, v));
   return clamped === 0 ? 0 : clamped;
+}
+
+interface FaceTrackerRuntimeState {
+  attachSeq: number;
+  rvfcToken: number;
+}
+
+const faceTrackerRuntimeStates = new WeakMap<WebcamFaceTracker, FaceTrackerRuntimeState>();
+
+function getFaceTrackerRuntimeState(tracker: WebcamFaceTracker): FaceTrackerRuntimeState {
+  let state = faceTrackerRuntimeStates.get(tracker);
+  if (!state) {
+    state = { attachSeq: 0, rvfcToken: 0 };
+    faceTrackerRuntimeStates.set(tracker, state);
+  }
+  return state;
 }
 
 function createIdleTelemetry(active: boolean, fps: number): TrackingTelemetry {
@@ -178,10 +195,18 @@ export function mapWebcamHeadAngles(
   const mirrorSign = mirror ? -1 : 1;
   const screenRightSign = mirror ? 1 : -1;
   return {
-    yawDeg: clamp((raw.yaw - calibration.yaw) * 1.18 * headSensitivity * mirrorSign, -30, 30),
-    pitchDeg: clamp(-(raw.pitch - calibration.pitch) * 1.28 * headSensitivity, -30, 30),
+    yawDeg: clamp(
+      wrapAngleDeltaDeg(raw.yaw - calibration.yaw) * 1.18 * headSensitivity * mirrorSign,
+      -30,
+      30
+    ),
+    pitchDeg: clamp(
+      -wrapAngleDeltaDeg(raw.pitch - calibration.pitch) * 1.28 * headSensitivity,
+      -30,
+      30
+    ),
     rollDeg: clamp(
-      (raw.roll - calibration.roll) * 1.08 * headSensitivity * screenRightSign,
+      wrapAngleDeltaDeg(raw.roll - calibration.roll) * 1.08 * headSensitivity * screenRightSign,
       -30,
       30
     ),
@@ -374,7 +399,8 @@ export class WebcamFaceTracker {
           }
 
           this.stream = stream;
-          for (const track of stream.getVideoTracks()) {
+          const videoTracks = stream.getVideoTracks();
+          for (const track of videoTracks) {
             if (typeof track.addEventListener !== 'function') continue;
             const handleEnded = () => {
               if (this.sessionSeq !== session) return;
@@ -385,6 +411,11 @@ export class WebcamFaceTracker {
             if (typeof track.removeEventListener === 'function') {
               this.trackEndedCleanups.push(() => track.removeEventListener('ended', handleEnded));
             }
+          }
+          if (videoTracks.some((track) => track.readyState === 'ended')) {
+            this.stop();
+            onEnded?.();
+            return;
           }
           await this.attachVideo(this.video ?? videoEl);
         });
@@ -406,6 +437,8 @@ export class WebcamFaceTracker {
   }
 
   public async attachVideo(videoEl: HTMLVideoElement): Promise<void> {
+    const state = getFaceTrackerRuntimeState(this);
+    const attachSeq = ++state.attachSeq;
     if (this.video !== videoEl) {
       if (this.video) {
         this.clearVideoFrameWatcher();
@@ -436,9 +469,11 @@ export class WebcamFaceTracker {
       await videoEl.play();
     } catch (err) {
       // Detaching a video during a stop or layout switch can interrupt play().
-      if (this.video === videoEl && this.stream === stream) throw err;
+      if (attachSeq === state.attachSeq && this.video === videoEl && this.stream === stream) {
+        throw err;
+      }
     }
-    if (this.video === videoEl && this.stream === stream) {
+    if (attachSeq === state.attachSeq && this.video === videoEl && this.stream === stream) {
       this.startVideoFrameWatcher(videoEl);
     }
   }
@@ -494,6 +529,7 @@ export class WebcamFaceTracker {
 
   public stop(): void {
     this.sessionSeq++;
+    getFaceTrackerRuntimeState(this).attachSeq += 1;
     this.running = false;
     this.pendingCalibration = null;
     this.clearVideoFrameWatcher();
@@ -561,6 +597,7 @@ export class WebcamFaceTracker {
   }
 
   private clearVideoFrameWatcher(): void {
+    getFaceTrackerRuntimeState(this).rvfcToken += 1;
     const video = this.videoFrameVideo;
     if (
       video &&
@@ -588,22 +625,28 @@ export class WebcamFaceTracker {
   private startVideoFrameWatcher(video: HTMLVideoElement): void {
     this.clearVideoFrameWatcher();
     if (typeof video.requestVideoFrameCallback !== 'function') return;
+    const state = getFaceTrackerRuntimeState(this);
+    const tok = ++state.rvfcToken;
     const onFrame = () => {
-      if (this.videoFrameVideo !== video) return;
+      if (tok !== state.rvfcToken || this.videoFrameVideo !== video) return;
       this.videoFrameSeq += 1;
       try {
         this.videoFrameCallbackId = video.requestVideoFrameCallback(onFrame);
       } catch {
-        this.videoFrameVideo = null;
-        this.videoFrameCallbackId = null;
+        if (tok === state.rvfcToken) {
+          this.videoFrameVideo = null;
+          this.videoFrameCallbackId = null;
+        }
       }
     };
     this.videoFrameVideo = video;
     try {
       this.videoFrameCallbackId = video.requestVideoFrameCallback(onFrame);
     } catch {
-      this.videoFrameVideo = null;
-      this.videoFrameCallbackId = null;
+      if (tok === state.rvfcToken) {
+        this.videoFrameVideo = null;
+        this.videoFrameCallbackId = null;
+      }
     }
   }
 
@@ -935,8 +978,9 @@ export class WebcamFaceTracker {
 
     // Per-channel One-Euro Adaptive Low-Pass Filtering
     // Higher config.smoothing -> lower minCutoff (silky steady), lower smoothing -> higher minCutoff (snappy)
-    const baseMinCutoff = 0.65 + (1 - config.smoothing) * 3.8;
-    const baseBeta = 0.02 + (1 - config.smoothing) * 0.14;
+    const smoothing = clamp(Number.isFinite(config.smoothing) ? config.smoothing : 0.35, 0, 1);
+    const baseMinCutoff = 0.65 + (1 - smoothing) * 3.8;
+    const baseBeta = 0.02 + (1 - smoothing) * 0.14;
 
     for (const key of Object.keys(target) as ParamId[]) {
       const val = target[key]!;

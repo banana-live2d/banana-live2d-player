@@ -46,6 +46,7 @@ export interface LiveFormantCues {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
   return Math.max(lo, Math.min(hi, v));
 }
 
@@ -61,10 +62,21 @@ function percentile(values: Float32Array, p: number): number {
  * sibilant features and real voiced spans.
  */
 export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAnalysis {
+  const safeHopMs = Number.isFinite(hopMs) && hopMs > 0 ? hopMs : 10;
   const sr = buffer.sampleRate;
   const len = buffer.length;
-  const durationMs = (len / sr) * 1000;
   const chCount = buffer.numberOfChannels;
+  if (!Number.isFinite(sr) || sr <= 0 || len <= 0 || chCount <= 0) {
+    return {
+      durationMs: 0,
+      hopMs: safeHopMs,
+      energy: new Float32Array(0),
+      sibilant: new Float32Array(0),
+      voiced: new Uint8Array(0),
+      islands: [],
+    };
+  }
+  const durationMs = (len / sr) * 1000;
 
   // Mono downmix
   const mono = new Float32Array(len);
@@ -72,11 +84,14 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
     const ch = buffer.getChannelData(c);
     const gain = 1 / chCount;
     for (let i = 0; i < len; i++) {
-      mono[i] += ch[i] * gain;
+      const sample = ch[i];
+      if (Number.isFinite(sample)) {
+        mono[i] += sample * gain;
+      }
     }
   }
 
-  const hopSamples = Math.max(1, Math.round((sr * hopMs) / 1000));
+  const hopSamples = Math.max(1, Math.round((sr * safeHopMs) / 1000));
   const winSamples = Math.max(hopSamples, Math.round((sr * 25) / 1000));
   const frameCount = Math.max(1, Math.ceil(len / hopSamples));
 
@@ -152,7 +167,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
   }
 
   // Bridge in-sentence plosive / phoneme gaps shorter than 95ms; keep real punctuation / breath pauses >= 95ms
-  const maxBridgeFrames = Math.round(95 / hopMs);
+  const maxBridgeFrames = Math.round(95 / safeHopMs);
   let gapStart = -1;
   for (let f = 0; f < frameCount; f++) {
     if (voiced[f] === 0) {
@@ -166,7 +181,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
   }
 
   // Drop very short noise clicks (< 40ms) and collect speech islands
-  const minIslandFrames = Math.max(2, Math.round(40 / hopMs));
+  const minIslandFrames = Math.max(2, Math.round(40 / safeHopMs));
   const islands: SpeechIsland[] = [];
   let runStart = -1;
   for (let f = 0; f <= frameCount; f++) {
@@ -181,8 +196,8 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
           if (smoothEnergy[k] > peak) peak = smoothEnergy[k];
         }
         islands.push({
-          startMs: runStart * hopMs,
-          endMs: Math.min(durationMs, f * hopMs),
+          startMs: runStart * safeHopMs,
+          endMs: Math.min(durationMs, f * safeHopMs),
           peak,
         });
       } else {
@@ -194,7 +209,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
 
   return {
     durationMs,
-    hopMs,
+    hopMs: safeHopMs,
     energy: smoothEnergy,
     sibilant,
     voiced,
@@ -230,7 +245,14 @@ export function hasAudibleEnergy(analysis: AudioLipAnalysis, minEnergy = 0.045):
 /** Linearly samples the pre-analysed envelope at a given millisecond (supports lookahead). */
 export function sampleAudioFrame(analysis: AudioLipAnalysis, ms: number): AudioFrameSample {
   const n = analysis.energy.length;
-  if (n === 0 || ms < 0 || ms > analysis.durationMs) {
+  if (
+    n === 0 ||
+    !Number.isFinite(ms) ||
+    !Number.isFinite(analysis.hopMs) ||
+    analysis.hopMs <= 0 ||
+    ms < 0 ||
+    ms > analysis.durationMs
+  ) {
     return { energy: 0, sibilant: 0, voiced: false };
   }
   const f = ms / analysis.hopMs;
@@ -389,7 +411,10 @@ export function alignTimelineToAudio(
  * The node applies that factor on every read, so its smoothing speeds up at higher frame rates.
  */
 export function analyserSmoothingTauSec(smoothingTimeConstant: number): number {
-  return -(1 / 60) / Math.log(smoothingTimeConstant);
+  const safe = Number.isFinite(smoothingTimeConstant)
+    ? Math.max(1e-6, Math.min(1 - 1e-6, smoothingTimeConstant))
+    : 0.65;
+  return -(1 / 60) / Math.log(safe);
 }
 
 // exp/log are cheaper than pow(10, x) / log10 in V8.
@@ -397,7 +422,16 @@ const DB_TO_MAGNITUDE = Math.LN10 / 20;
 
 /** Number of leading bins (of `binCount`) that cover 0..`hz`. */
 export function spectrumBinsThroughHz(hz: number, binCount: number, sampleRate: number): number {
-  return Math.min(binCount, Math.ceil(hz / ((sampleRate * 0.5) / binCount)) + 1);
+  if (
+    !Number.isFinite(hz) ||
+    !Number.isFinite(binCount) ||
+    !Number.isFinite(sampleRate) ||
+    binCount <= 0 ||
+    sampleRate <= 0
+  ) {
+    return 0;
+  }
+  return Math.max(0, Math.min(binCount, Math.ceil(hz / ((sampleRate * 0.5) / binCount)) + 1));
 }
 
 /**
@@ -519,7 +553,12 @@ export function extractLiveFormantCuesInto(
     const hi = edgeBin(VOCAL_BAND_HZ[band + 1], hzPerBin, binCount);
     let sum = 0;
     for (let i = lo; i < hi; i++) {
-      const db = freqDb[i] > -200 ? freqDb[i] : -200;
+      const rawDb = freqDb[i];
+      const db = Number.isFinite(rawDb)
+        ? Math.max(-200, Math.min(100, rawDb))
+        : rawDb === Infinity
+          ? 100
+          : -200;
       dbSum += db;
       sum += Math.exp(db * DB_TO_POWER);
     }
@@ -532,8 +571,11 @@ export function extractLiveFormantCuesInto(
   const sibHi = edgeBin(SIBILANT_BAND_HZ[1], hzPerBin, binCount);
   let sibSum = 0;
   for (let i = sibLo; i < sibHi; i++) {
-    const db = freqDb[i];
-    if (db > -200) sibSum += Math.exp(db * DB_TO_POWER);
+    const rawDb = freqDb[i];
+    if (rawDb > -200) {
+      const db = rawDb < 100 ? rawDb : 100;
+      sibSum += Math.exp(db * DB_TO_POWER);
+    }
   }
   const pSib = sibHi > sibLo ? sibSum / (sibHi - sibLo) : 0;
   const pF1Low = bandPowerScratch[0];
@@ -569,7 +611,16 @@ export function extractLiveFormantCuesInto(
     f2Presence;
   const sibShare = pSib / total;
 
-  if (voicing >= 0.9 && sibShare < 0.2 && dtMicros > 0) {
+  if (
+    voicing >= 0.9 &&
+    sibShare < 0.2 &&
+    dtMicros > 0 &&
+    Number.isFinite(spreadDb) &&
+    Number.isFinite(roundDb)
+  ) {
+    if (!Number.isFinite(tracker.spreadMeanDb)) tracker.spreadMeanDb = SPREAD_PRIOR_DB;
+    if (!Number.isFinite(tracker.roundMeanDb)) tracker.roundMeanDb = ROUND_PRIOR_DB;
+    if (!Number.isFinite(tracker.voicedSec)) tracker.voicedSec = 0;
     const dtSec = dtMicros * 1e-6;
     const tau = Math.min(FORMANT_MEAN_TAU_SEC, FORMANT_PRIOR_SEC + tracker.voicedSec);
     const a = 1 - Math.exp(-dtSec / tau);
@@ -881,7 +932,8 @@ export class AudioLipSyncAnalyzer {
         return;
       }
       this.stream = stream;
-      for (const track of stream.getAudioTracks()) {
+      const audioTracks = stream.getAudioTracks();
+      for (const track of audioTracks) {
         track.addEventListener(
           'ended',
           () => {
@@ -891,6 +943,11 @@ export class AudioLipSyncAnalyzer {
           },
           { once: true }
         );
+      }
+      if (audioTracks.some((track) => track.readyState === 'ended')) {
+        this.stop();
+        onEnded?.();
+        return;
       }
       const src = ctx.createMediaStreamSource(this.stream);
       this.sourceNode = src;
@@ -1013,6 +1070,13 @@ export class AudioLipSyncAnalyzer {
     if (!this.analyser || !this.data) {
       return writeAudioLipSyncFrame(out, 0, 0, 0, 0, 0);
     }
+    if (!Number.isFinite(this.envVol)) this.envVol = 0;
+    if (!Number.isFinite(this.smoothVol)) this.smoothVol = 0;
+    if (!Number.isFinite(this.smoothForm)) this.smoothForm = 0;
+    if (!Number.isFinite(this.smoothFunnel)) this.smoothFunnel = 0;
+    if (!Number.isFinite(this.smoothPucker)) this.smoothPucker = 0;
+    if (!Number.isFinite(this.holdTimer)) this.holdTimer = 0;
+    if (!Number.isFinite(this.noiseFloor)) this.noiseFloor = NOISE_FLOOR_START;
     // Explicit `options != null` instead of `options?.x`: merging `undefined` with a double
     // option boxes a HeapNumber on every frame.
     const dt =
@@ -1131,12 +1195,16 @@ export class AudioLipSyncAnalyzer {
     }
 
     const smoothing = clamp(
-      options != null && options.smoothing != null ? options.smoothing : 0.35,
+      options != null && options.smoothing != null && Number.isFinite(options.smoothing)
+        ? options.smoothing
+        : 0.35,
       0.05,
       0.85
     );
     const sensitivity = clamp(
-      options != null && options.sensitivity != null ? options.sensitivity : 1.0,
+      options != null && options.sensitivity != null && Number.isFinite(options.sensitivity)
+        ? options.sensitivity
+        : 1.0,
       0.35,
       2.0
     );

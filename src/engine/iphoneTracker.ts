@@ -87,6 +87,39 @@ function clamp(v: number, lo: number, hi: number): number {
   return clamped === 0 ? 0 : clamped;
 }
 
+type IPhoneBridgeStatusWithSeq = IPhoneBridgeStatus & { statusSeq?: number };
+
+interface IPhoneTrackerRuntimeState {
+  probeSeq: number;
+  statusSeq: number | null;
+  needsReprobeOnOpen: boolean;
+}
+
+const iphoneRuntimeStates = new WeakMap<IPhoneVtsTracker, IPhoneTrackerRuntimeState>();
+
+function getIphoneRuntimeState(tracker: IPhoneVtsTracker): IPhoneTrackerRuntimeState {
+  let state = iphoneRuntimeStates.get(tracker);
+  if (!state) {
+    state = { probeSeq: 0, statusSeq: null, needsReprobeOnOpen: false };
+    iphoneRuntimeStates.set(tracker, state);
+  }
+  return state;
+}
+
+function acceptStatusSeq(
+  state: IPhoneTrackerRuntimeState,
+  status: IPhoneBridgeStatusWithSeq
+): boolean {
+  if (typeof status.statusSeq !== 'number' || !Number.isFinite(status.statusSeq)) {
+    return true;
+  }
+  if (state.statusSeq !== null && status.statusSeq < state.statusSeq) {
+    return false;
+  }
+  state.statusSeq = status.statusSeq;
+  return true;
+}
+
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
@@ -437,31 +470,39 @@ export class IPhoneVtsTracker {
    */
   public async probeBridge(): Promise<IPhoneBridgeStatus | null> {
     if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
+    const state = getIphoneRuntimeState(this);
     const seq = this.requestSeq;
+    const probeSeq = ++state.probeSeq;
     try {
       const res = await fetch('/api/iphone/status', { cache: 'no-store' });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
-        if (seq === this.requestSeq) {
+        if (seq === this.requestSeq && probeSeq === state.probeSeq) {
           this.bridgeAvailable = false;
         }
         return null;
       }
-      const data = (await res.json()) as IPhoneBridgeStatus;
+      const data = (await res.json()) as IPhoneBridgeStatusWithSeq;
       if (typeof data.connected !== 'boolean') {
-        if (seq === this.requestSeq) {
+        if (seq === this.requestSeq && probeSeq === state.probeSeq) {
           this.bridgeAvailable = false;
         }
         return null;
       }
-      if (seq !== this.requestSeq) {
+      if (seq !== this.requestSeq || probeSeq !== state.probeSeq) {
+        return this.status;
+      }
+      if (!acceptStatusSeq(state, data)) {
         return this.status;
       }
       this.bridgeAvailable = true;
       this.status = data;
+      if (!data.connected) {
+        this.resetLiveState();
+      }
       return data;
     } catch {
-      if (seq === this.requestSeq) {
+      if (seq === this.requestSeq && probeSeq === state.probeSeq) {
         this.bridgeAvailable = false;
       }
       return null;
@@ -477,13 +518,24 @@ export class IPhoneVtsTracker {
     this.streamCallbacks = callbacks;
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
 
+    const state = getIphoneRuntimeState(this);
     const es = new EventSource('/api/iphone/stream');
     this.es = es;
+
+    es.addEventListener('open', () => {
+      if (this.es !== es || !state.needsReprobeOnOpen) return;
+      state.needsReprobeOnOpen = false;
+      void this.probeBridge().then((st) => {
+        if (st && this.es === es) {
+          callbacks.onStatus?.(st);
+        }
+      });
+    });
 
     es.addEventListener('status', (ev) => {
       if (this.es !== es) return;
       try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as IPhoneBridgeStatus;
+        const parsed = JSON.parse((ev as MessageEvent).data) as IPhoneBridgeStatusWithSeq;
         this.bridgeAvailable = true;
         if (
           this.pendingDisconnects > 0 &&
@@ -492,6 +544,10 @@ export class IPhoneVtsTracker {
         ) {
           return;
         }
+        if (!acceptStatusSeq(state, parsed)) {
+          return;
+        }
+        state.probeSeq += 1;
         this.status = parsed;
         if (!parsed.connected) {
           this.resetLiveState();
@@ -538,6 +594,8 @@ export class IPhoneVtsTracker {
 
     es.addEventListener('error', () => {
       if (this.es !== es) return;
+      state.probeSeq += 1;
+      state.needsReprobeOnOpen = true;
       const wasActive =
         this.status.connected ||
         this.status.receiving ||
@@ -573,16 +631,25 @@ export class IPhoneVtsTracker {
   }
 
   public unsubscribe(): void {
+    getIphoneRuntimeState(this).probeSeq += 1;
     this.streamCallbacks = null;
     if (this.es) {
       this.es.close();
       this.es = null;
     }
+    this.status = {
+      ...this.status,
+      connected: false,
+      receiving: false,
+      pps: 0,
+    };
     this.resetLiveState();
   }
 
   public async connectPhone(ip: string, port = 21412): Promise<IPhoneBridgeStatus> {
+    const state = getIphoneRuntimeState(this);
     const seq = ++this.requestSeq;
+    state.probeSeq += 1;
     const res = await fetch('/api/iphone/connect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -590,26 +657,43 @@ export class IPhoneVtsTracker {
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
+      if (seq !== this.requestSeq) {
+        return this.status;
+      }
       throw new Error('BRIDGE_UNAVAILABLE');
     }
-    const data = (await res.json()) as { ok: boolean; status?: IPhoneBridgeStatus; error?: string };
+    const data = (await res.json()) as {
+      ok: boolean;
+      status?: IPhoneBridgeStatusWithSeq;
+      error?: string;
+    };
     if (!res.ok || !data.ok || !data.status) {
+      if (seq !== this.requestSeq) {
+        return this.status;
+      }
       throw new Error(data.error || 'CONNECT_FAILED');
     }
     if (seq !== this.requestSeq) {
       return this.status;
     }
+    if (!acceptStatusSeq(state, data.status)) {
+      return this.status;
+    }
+    if (this.streamCallbacks && (!this.es || this.es.readyState === 2)) {
+      this.subscribe(this.streamCallbacks);
+      state.needsReprobeOnOpen = true;
+    }
+    state.probeSeq += 1;
     this.resetLiveState();
     this.bridgeAvailable = true;
     this.status = data.status;
-    if (this.streamCallbacks && (!this.es || this.es.readyState === 2)) {
-      this.subscribe(this.streamCallbacks);
-    }
     return data.status;
   }
 
   public async disconnectPhone(): Promise<IPhoneBridgeStatus> {
+    const state = getIphoneRuntimeState(this);
     const seq = ++this.requestSeq;
+    state.probeSeq += 1;
     const disconnectedStatus: IPhoneBridgeStatus = {
       ...this.status,
       connected: false,
@@ -625,14 +709,17 @@ export class IPhoneVtsTracker {
       const res = await fetch('/api/iphone/disconnect', { method: 'POST' });
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { ok: boolean; status?: IPhoneBridgeStatus };
+        const data = (await res.json()) as { ok: boolean; status?: IPhoneBridgeStatusWithSeq };
         if (seq === this.requestSeq && data.ok && data.status) {
-          this.status = {
-            ...data.status,
-            connected: false,
-            receiving: false,
-            pps: 0,
-          };
+          if (acceptStatusSeq(state, data.status)) {
+            state.probeSeq += 1;
+            this.status = {
+              ...data.status,
+              connected: false,
+              receiving: false,
+              pps: 0,
+            };
+          }
         }
       }
     } catch {
@@ -879,8 +966,9 @@ export class IPhoneVtsTracker {
       ParamNoseSneer: fineMouth.noseSneer,
     };
 
-    const baseMinCutoff = 0.85 + (1 - config.smoothing) * 4.2;
-    const baseBeta = 0.03 + (1 - config.smoothing) * 0.16;
+    const smoothing = clamp(Number.isFinite(config.smoothing) ? config.smoothing : 0.35, 0, 1);
+    const baseMinCutoff = 0.85 + (1 - smoothing) * 4.2;
+    const baseBeta = 0.03 + (1 - smoothing) * 0.16;
 
     for (const key of Object.keys(target) as ParamId[]) {
       const val = target[key]!;
@@ -911,8 +999,8 @@ export class IPhoneVtsTracker {
         headRoll: rollDeg,
         jawOpen: mouthOpenY,
         // Telemetry reports anatomical left/right blinks (matching WebcamFaceTracker's fresh-frame path).
-        eyeBlinkL: vtsBlinkR,
-        eyeBlinkR: vtsBlinkL,
+        eyeBlinkL: clamp(vtsBlinkR, 0, 1),
+        eyeBlinkR: clamp(vtsBlinkL, 0, 1),
       },
     };
   }

@@ -64,9 +64,10 @@ export function planTrackingSourceSwitch(
   input: TrackingSourceSwitchInput
 ): TrackingSourceSwitchPlan {
   if (input.nextSource === 'iphone') {
+    const stopWebcam = input.webcamRunning || input.webcamStarting;
     return {
-      stopWebcam: input.webcamRunning || input.webcamStarting,
-      resetTelemetry: !input.petOpen && !input.iphoneConnected,
+      stopWebcam,
+      resetTelemetry: !input.petOpen && (stopWebcam || !input.iphoneConnected),
     };
   }
   return {

@@ -1671,6 +1671,7 @@ test('mapIphoneBodyPosition and IPhoneVtsTracker.step align 6DoF X/Y/Z with VTS 
   assert.equal(afterUnsub.params, null);
   assert.equal(afterUnsub.telemetry.faceDetected, false);
   // A malformed first packet in a new session falls back to calibrated neutral rather than a stale prior pose
+  tracker.status = { ...tracker.getStatus(), connected: true, receiving: true };
   tracker.latestPacket = {
     timestamp: Date.now(),
     hotkey: -1,

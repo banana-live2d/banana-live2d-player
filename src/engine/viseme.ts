@@ -196,7 +196,7 @@ class TimelineBuilder {
   public t = 0;
 
   public push(viseme: Viseme, durMs: number, charIndex: number): void {
-    if (durMs <= 0) return;
+    if (!Number.isFinite(durMs) || durMs <= 0) return;
     const last = this.segments[this.segments.length - 1];
     if (last && last.viseme === viseme && Math.abs(last.startMs + last.durMs - this.t) < 0.5) {
       last.durMs += durMs;
@@ -208,7 +208,7 @@ class TimelineBuilder {
 
   public extendLast(durMs: number): void {
     const last = this.segments[this.segments.length - 1];
-    if (!last || last.viseme === 'REST' || durMs <= 0) return;
+    if (!last || last.viseme === 'REST' || !Number.isFinite(durMs) || durMs <= 0) return;
     last.durMs += durMs;
     this.t += durMs;
   }
@@ -532,7 +532,7 @@ export function buildVisemeTimelineSync(
   rateOrOptions: number | BuildVisemeTimelineOptions = 1
 ): VisemeTimeline {
   const rate = typeof rateOrOptions === 'number' ? rateOrOptions : (rateOrOptions.rate ?? 1);
-  const safeRate = Math.min(2.5, Math.max(0.5, rate));
+  const safeRate = Number.isFinite(rate) ? Math.min(2.5, Math.max(0.5, rate)) : 1;
   // Kana means Japanese: skip pinyin for kanji (otherwise they would be read with Chinese sounds), use fallback visemes
   const isJapanese = KANA_RE.test(text);
   const pinyin =

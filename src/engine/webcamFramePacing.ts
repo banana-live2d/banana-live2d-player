@@ -28,6 +28,7 @@ export function shouldPaceWebcamFrame(
   nowMs: number,
   rawLimit: WebcamFpsLimit | number
 ): boolean {
+  if (!Number.isFinite(nowMs)) return false;
   const limit = normalizeWebcamFpsLimit(rawLimit);
   if (limit === 0) {
     pacer.limitFps = 0;

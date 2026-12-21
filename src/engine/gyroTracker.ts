@@ -46,7 +46,86 @@ interface DeviceEventWithPermission {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+
+function gravityFromEulerDeg(pitchDeg: number, rollDeg: number): Vec3 {
+  const p = pitchDeg * DEG_TO_RAD;
+  const r = rollDeg * DEG_TO_RAD;
+  return {
+    x: Math.cos(p) * Math.sin(r),
+    y: Math.sin(p),
+    z: -Math.cos(p) * Math.cos(r),
+  };
+}
+
+function relativeGravityTiltDeg(current: Vec3, origin: Vec3): GyroTiltAngles {
+  // Build an orthonormal tangent basis (right, up) perpendicular to the calibrated
+  // gravity unit vector so crossing beta = ±90 deg stays smooth with no Euler flip.
+  let rx = 1 - origin.x * origin.x;
+  let ry = -origin.x * origin.y;
+  let rz = -origin.x * origin.z;
+  let rLen = Math.hypot(rx, ry, rz);
+  if (rLen < 1e-3) {
+    // Origin points nearly along ±X (device resting on its side edge).
+    rx = origin.z;
+    ry = 0;
+    rz = -origin.x;
+    rLen = Math.hypot(rx, ry, rz);
+  }
+  if (rLen < 1e-6) {
+    return { pitchDeg: 0, rollDeg: 0 };
+  }
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+
+  // up = right × origin
+  const ux = ry * origin.z - rz * origin.y;
+  const uy = rz * origin.x - rx * origin.z;
+  const uz = rx * origin.y - ry * origin.x;
+
+  const dotRight = clamp(current.x * rx + current.y * ry + current.z * rz, -1, 1);
+  const dotUp = clamp(current.x * ux + current.y * uy + current.z * uz, -1, 1);
+  return {
+    pitchDeg: Math.asin(dotUp) * RAD_TO_DEG,
+    rollDeg: Math.asin(dotRight) * RAD_TO_DEG,
+  };
+}
+
+interface GyroTrackerRuntimeState {
+  originGravity: Vec3 | null;
+  latestGravity: Vec3 | null;
+  timeoutMs: number;
+  watchdogSession: number;
+  onVisibilityChange: (() => void) | null;
+}
+
+const gyroRuntimeStates = new WeakMap<DeviceGyroTracker, GyroTrackerRuntimeState>();
+
+function getGyroRuntimeState(tracker: DeviceGyroTracker): GyroTrackerRuntimeState {
+  let state = gyroRuntimeStates.get(tracker);
+  if (!state) {
+    state = {
+      originGravity: null,
+      latestGravity: null,
+      timeoutMs: 1800,
+      watchdogSession: 0,
+      onVisibilityChange: null,
+    };
+    gyroRuntimeStates.set(tracker, state);
+  }
+  return state;
 }
 
 function softNormalize(value: number, scale: number): number {
@@ -105,8 +184,11 @@ export function computeGravityTiltFromAccel(
   }
   const mag = Math.hypot(ax, ay, az);
   if (mag < 1.0) return null;
-  const pitchDeg = (Math.atan2(-ay, Math.hypot(ax, az)) * 180) / Math.PI;
-  const rollDeg = (Math.atan2(ax, -az) * 180) / Math.PI;
+  const horiz = Math.hypot(ax, az);
+  const pitchDeg = (Math.atan2(-ay, horiz) * 180) / Math.PI;
+  // Smoothly damp roll toward 0 near vertical posture where atan2(ax, -az) wraps ±180 deg.
+  const rollWeight = clamp((horiz / mag - 0.02) / 0.18, 0, 1);
+  const rollDeg = ((Math.atan2(ax, -az) * 180) / Math.PI) * rollWeight;
   return { pitchDeg, rollDeg };
 }
 
@@ -118,7 +200,8 @@ export function projectAccelToScreen(
   ay: number,
   screenAngleDeg: number
 ): { x: number; y: number } {
-  const rad = (screenAngleDeg * Math.PI) / 180;
+  const safeAngle = Number.isFinite(screenAngleDeg) ? screenAngleDeg : 0;
+  const rad = (safeAngle * Math.PI) / 180;
   const cosA = Math.cos(rad);
   const sinA = Math.sin(rad);
   return {
@@ -296,14 +379,49 @@ export class DeviceGyroTracker {
     window.addEventListener('orientationchange', this.handleScreenOrientationChange);
     window.screen?.orientation?.addEventListener?.('change', this.handleScreenOrientationChange);
 
+    const state = getGyroRuntimeState(this);
     const timeoutMs = callbacks?.timeoutMs ?? 1800;
-    this.watchdogTimer = window.setTimeout(() => {
-      if (this.running && !this.hasReading && this.sessionSeq === session) {
-        const cb = this.onUnavailableCb;
-        this.stop();
-        cb?.();
+    state.timeoutMs = timeoutMs;
+    state.watchdogSession = session;
+
+    const armWatchdog = () => {
+      if (this.watchdogTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout?.(this.watchdogTimer);
+        this.watchdogTimer = null;
       }
-    }, timeoutMs);
+      if (!this.running || this.hasReading || this.sessionSeq !== session) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      this.watchdogTimer = window.setTimeout(() => {
+        if (
+          this.running &&
+          !this.hasReading &&
+          this.sessionSeq === session &&
+          !(typeof document !== 'undefined' && document.hidden)
+        ) {
+          const cb = this.onUnavailableCb;
+          this.stop();
+          cb?.();
+        }
+      }, timeoutMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (!this.running || this.hasReading || this.sessionSeq !== session) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (this.watchdogTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout?.(this.watchdogTimer);
+          this.watchdogTimer = null;
+        }
+      } else {
+        armWatchdog();
+      }
+    };
+    state.onVisibilityChange = onVisibilityChange;
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    armWatchdog();
 
     return { ok: true };
   }
@@ -314,6 +432,17 @@ export class DeviceGyroTracker {
   }
 
   private detachAndReset(): void {
+    const state = getGyroRuntimeState(this);
+    if (
+      state.onVisibilityChange &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('visibilitychange', state.onVisibilityChange);
+    }
+    state.onVisibilityChange = null;
+    state.originGravity = null;
+    state.latestGravity = null;
     if (this.watchdogTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout?.(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -345,19 +474,28 @@ export class DeviceGyroTracker {
   }
 
   public calibrateNeutral(): void {
+    const state = getGyroRuntimeState(this);
     if (this.hasReading) {
       this.originPitch = this.latestRawPitch;
       this.originRoll = this.latestRawRoll;
+      state.originGravity = state.latestGravity
+        ? { ...state.latestGravity }
+        : gravityFromEulerDeg(this.latestRawPitch, this.latestRawRoll);
       this.targetPitch = 0;
       this.targetRoll = 0;
     } else {
       this.originPitch = null;
       this.originRoll = null;
+      state.originGravity = null;
     }
   }
 
   public step(dtRaw: number, sensitivity = 1.0): GyroStepResult {
-    const dt = clamp(dtRaw, 0.001, 0.05);
+    const dt = Number.isFinite(dtRaw) ? clamp(dtRaw, 0.001, 0.05) : 1 / 60;
+    if (!Number.isFinite(this.smoothPitch)) this.smoothPitch = 0;
+    if (!Number.isFinite(this.smoothRoll)) this.smoothRoll = 0;
+    if (!Number.isFinite(this.impulseX)) this.impulseX = 0;
+    if (!Number.isFinite(this.impulseY)) this.impulseY = 0;
     const alpha = 1 - Math.exp(-10.5 * dt);
     this.smoothPitch += (this.targetPitch - this.smoothPitch) * alpha;
     this.smoothRoll += (this.targetRoll - this.smoothRoll) * alpha;
@@ -377,8 +515,9 @@ export class DeviceGyroTracker {
   }
 
   private applyRawOrientation(pitchDeg: number, rollDeg: number): void {
-    this.latestRawPitch = pitchDeg;
-    this.latestRawRoll = rollDeg;
+    const session = this.sessionSeq;
+    const state = getGyroRuntimeState(this);
+    const currentGravity = gravityFromEulerDeg(pitchDeg, rollDeg);
 
     if (!this.hasReading) {
       this.hasReading = true;
@@ -387,16 +526,23 @@ export class DeviceGyroTracker {
         this.watchdogTimer = null;
       }
       this.onFirstReadingCb?.();
+      if (session !== this.sessionSeq || !this.running) {
+        return;
+      }
     }
 
-    if (this.originPitch === null || this.originRoll === null) {
+    this.latestRawPitch = pitchDeg;
+    this.latestRawRoll = rollDeg;
+    state.latestGravity = currentGravity;
+
+    if (this.originPitch === null || this.originRoll === null || state.originGravity === null) {
       this.originPitch = pitchDeg;
       this.originRoll = rollDeg;
+      state.originGravity = currentGravity;
     }
 
-    const dPitch = wrapAngleDelta(pitchDeg - this.originPitch);
-    const dRoll = wrapAngleDelta(rollDeg - this.originRoll);
-    const screenTilt = projectTiltToScreen(dPitch, dRoll, getScreenOrientationAngle());
+    const rel = relativeGravityTiltDeg(currentGravity, state.originGravity);
+    const screenTilt = projectTiltToScreen(rel.pitchDeg, rel.rollDeg, getScreenOrientationAngle());
     this.targetPitch = clamp(screenTilt.pitchDeg, -65, 65);
     this.targetRoll = clamp(screenTilt.rollDeg, -65, 65);
   }
@@ -452,15 +598,55 @@ export class DeviceGyroTracker {
     // 2. Fallback gravity tilt when DeviceOrientationEvent is absent
     if (!this.orientationSeen && e.accelerationIncludingGravity) {
       const g = e.accelerationIncludingGravity;
-      const tilt = computeGravityTiltFromAccel(g.x, g.y, g.z);
-      if (tilt) {
-        this.applyRawOrientation(tilt.pitchDeg, tilt.rollDeg);
+      if (
+        typeof g.x === 'number' &&
+        typeof g.y === 'number' &&
+        typeof g.z === 'number' &&
+        Number.isFinite(g.x) &&
+        Number.isFinite(g.y) &&
+        Number.isFinite(g.z)
+      ) {
+        const mag = Math.hypot(g.x, g.y, g.z);
+        if (mag >= 1.0) {
+          const session = this.sessionSeq;
+          const state = getGyroRuntimeState(this);
+          const currentGravity: Vec3 = { x: g.x / mag, y: -g.y / mag, z: g.z / mag };
+          const tilt = computeGravityTiltFromAccel(g.x, g.y, g.z);
+          if (tilt) {
+            if (!this.hasReading) {
+              this.hasReading = true;
+              if (this.watchdogTimer !== null && typeof window !== 'undefined') {
+                window.clearTimeout(this.watchdogTimer);
+                this.watchdogTimer = null;
+              }
+              this.onFirstReadingCb?.();
+              if (session !== this.sessionSeq || !this.running) return;
+            }
+            this.latestRawPitch = tilt.pitchDeg;
+            this.latestRawRoll = tilt.rollDeg;
+            state.latestGravity = currentGravity;
+            if (
+              this.originPitch === null ||
+              this.originRoll === null ||
+              state.originGravity === null
+            ) {
+              this.originPitch = tilt.pitchDeg;
+              this.originRoll = tilt.rollDeg;
+              state.originGravity = currentGravity;
+            }
+            const rel = relativeGravityTiltDeg(currentGravity, state.originGravity);
+            const screenTilt = projectTiltToScreen(rel.pitchDeg, rel.rollDeg, screenAngle);
+            this.targetPitch = clamp(screenTilt.pitchDeg, -65, 65);
+            this.targetRoll = clamp(screenTilt.rollDeg, -65, 65);
+          }
+        }
       }
     }
   };
 
   private handleScreenOrientationChange = (): void => {
     if (!this.running) return;
+    getGyroRuntimeState(this).originGravity = null;
     this.originPitch = null;
     this.originRoll = null;
     this.prevGravX = null;

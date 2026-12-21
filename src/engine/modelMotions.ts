@@ -144,9 +144,10 @@ export class ModelMotionPlayer {
 
   /** Changes `working` in place. True when the motions blink by themselves. */
   sample(working: ParamValues, dt: number, idleOn: boolean): boolean {
-    const eyes = this.sampleIdle(working, dt, idleOn);
-    this.sampleHolds(working, dt);
-    return this.sampleClicks(working, dt) || eyes;
+    const safeDt = !Number.isFinite(dt) || dt <= 0 ? 0 : dt;
+    const eyes = this.sampleIdle(working, safeDt, idleOn);
+    this.sampleHolds(working, safeDt);
+    return this.sampleClicks(working, safeDt) || eyes;
   }
 
   private sampleIdle(working: ParamValues, dt: number, on: boolean): boolean {

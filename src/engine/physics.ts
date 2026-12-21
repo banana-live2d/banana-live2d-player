@@ -153,7 +153,7 @@ export class Live2DPhysicsEngine {
     );
     this.outputIds = outputIdsOf(this.chainSpecs);
     for (const k of Object.keys(this.impulsePeak)) delete this.impulsePeak[k];
-    this.stepSec = 1 / (fps && fps > 0 ? fps : 60);
+    this.stepSec = 1 / (fps && Number.isFinite(fps) && fps > 0 ? fps : 60);
     this.prevParams = {};
     this.clearSteps();
   }
@@ -185,7 +185,7 @@ export class Live2DPhysicsEngine {
     allowAutoBlink: boolean,
     externalForce?: PhysicsExternalForce
   ): ParamValues {
-    const dt = Math.min(Math.max(dtRaw, 0.001), 0.05);
+    const dt = Number.isFinite(dtRaw) ? Math.min(Math.max(dtRaw, 0.001), 0.05) : 1 / 60;
     this.elapsed += dt;
 
     const out = this.outParams;
@@ -193,14 +193,16 @@ export class Live2DPhysicsEngine {
 
     // 1. Natural Breathing cycle
     if (config.breathEnabled) {
-      const wave = 0.5 + 0.5 * Math.sin(this.elapsed * 1.82 * config.breathSpeed);
-      out.ParamBreath = Math.min(1, Math.max(0, wave * Math.min(1.4, config.breathAmp)));
+      const speed = finiteOr(config.breathSpeed, 1);
+      const amp = finiteOr(config.breathAmp, 1);
+      const wave = 0.5 + 0.5 * Math.sin(this.elapsed * 1.82 * speed);
+      out.ParamBreath = Math.min(1, Math.max(0, wave * Math.min(1.4, amp)));
     }
 
     // 2. Cybernetic Cat-Ear LED subtle alive pulse
     if (config.ledPulse) {
       const pulse = 0.09 * Math.sin(this.elapsed * 2.55) + 0.03 * Math.sin(this.elapsed * 5.2);
-      out.ParamCatEarGlow = Math.max(0, Math.min(1.5, out.ParamCatEarGlow + pulse));
+      out.ParamCatEarGlow = Math.max(0, Math.min(1.5, finiteOr(out.ParamCatEarGlow, 0) + pulse));
     }
 
     // 3. Natural Asymmetric Anime Auto-Blink (occasional double-blink!)
@@ -431,9 +433,11 @@ export class Live2DPhysicsEngine {
       if (spec.limit !== undefined) impulse = Math.max(-spec.limit, Math.min(spec.limit, impulse));
       const hairTuned = spec.tuning === 'hair';
       const hairStiffness = Number.isFinite(config.hairStiffness)
-        ? Math.max(0, config.hairStiffness)
+        ? Math.max(0, Math.min(4, config.hairStiffness))
         : 1;
-      const hairDamping = Number.isFinite(config.hairDamping) ? Math.max(0, config.hairDamping) : 1;
+      const hairDamping = Number.isFinite(config.hairDamping)
+        ? Math.max(0, Math.min(4, config.hairDamping))
+        : 1;
       const k = (spec.springs === 'user' ? hairStiffness : 1) * spec.stiffness;
       const d =
         (spec.springs === 'user' ? hairDamping : 1) *
@@ -503,6 +507,14 @@ export class Live2DPhysicsEngine {
       out.ParamBustX = 0;
       out.ParamBustY = 0;
       return;
+    }
+    if (
+      !Number.isFinite(this.bustX) ||
+      !Number.isFinite(this.bustVX) ||
+      !Number.isFinite(this.bustY) ||
+      !Number.isFinite(this.bustVY)
+    ) {
+      this.bustX = this.bustVX = this.bustY = this.bustVY = 0;
     }
     const soft = Number.isFinite(config.bustSoftness)
       ? Math.max(0.4, Math.min(2, config.bustSoftness))

@@ -153,7 +153,7 @@ test('planTrackingSourceSwitch clears stale iPhone telemetry when switching back
     { stopWebcam: true, resetTelemetry: true }
   );
 
-  // Switching Webcam (starting) -> iPhone while iPhone is already connected stops webcam and lets iPhone feed resume
+  // Switching Webcam (starting) -> iPhone while iPhone is connected stops webcam and clears stale webcam telemetry
   assert.deepEqual(
     planTrackingSourceSwitch({
       nextSource: 'iphone',
@@ -162,7 +162,31 @@ test('planTrackingSourceSwitch clears stale iPhone telemetry when switching back
       iphoneConnected: true,
       petOpen: false,
     }),
-    { stopWebcam: true, resetTelemetry: false }
+    { stopWebcam: true, resetTelemetry: true }
+  );
+
+  // Switching active Webcam -> idle-connected iPhone also clears webcam telemetry so it cannot leak onto iPhone tab
+  assert.deepEqual(
+    planTrackingSourceSwitch({
+      nextSource: 'iphone',
+      webcamRunning: true,
+      webcamStarting: false,
+      iphoneConnected: true,
+      petOpen: false,
+    }),
+    { stopWebcam: true, resetTelemetry: true }
+  );
+
+  // Switching to connected iPhone when webcam is NOT running preserves iPhone telemetry
+  assert.deepEqual(
+    planTrackingSourceSwitch({
+      nextSource: 'iphone',
+      webcamRunning: false,
+      webcamStarting: false,
+      iphoneConnected: true,
+      petOpen: false,
+    }),
+    { stopWebcam: false, resetTelemetry: false }
   );
 
   // When Desktop Pet owns telemetry, Studio source switch must not wipe Pet telemetry

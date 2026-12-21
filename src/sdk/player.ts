@@ -112,6 +112,23 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+interface PlayerRuntimeState {
+  loadSeq: number;
+  rafGen: number;
+  rafTick: ((nowMs: number) => void) | null;
+}
+
+const playerRuntimeStates = new WeakMap<CuteRigPlayer, PlayerRuntimeState>();
+
+function getPlayerRuntimeState(player: CuteRigPlayer): PlayerRuntimeState {
+  let state = playerRuntimeStates.get(player);
+  if (!state) {
+    state = { loadSeq: 0, rafGen: 0, rafTick: null };
+    playerRuntimeStates.set(player, state);
+  }
+  return state;
+}
+
 /**
  * Framework-free high-level character player wrapping `Live2DWebGLRenderer` and
  * `Live2DPhysicsEngine` with an optional `requestAnimationFrame` loop, smooth
@@ -235,6 +252,8 @@ export class CuteRigPlayer {
     this.loadAbort?.abort();
     const controller = new AbortController();
     this.loadAbort = controller;
+    const state = getPlayerRuntimeState(this);
+    const urlSeq = ++state.loadSeq;
 
     const signal = options?.signal;
     const onExternalAbort = () => controller.abort();
@@ -250,7 +269,7 @@ export class CuteRigPlayer {
         characterId: options?.characterId,
         signal: controller.signal,
       });
-      if (controller.signal.aborted || this.disposed) return manifest;
+      if (controller.signal.aborted || this.disposed || urlSeq !== state.loadSeq) return manifest;
       await this.loadManifest(manifest, options?.renderConfig, controller.signal);
       return manifest;
     } finally {
@@ -265,11 +284,24 @@ export class CuteRigPlayer {
     signal?: AbortSignal
   ): Promise<void> {
     if (this.disposed || signal?.aborted) return;
+    if (this.loadAbort && this.loadAbort.signal !== signal) {
+      this.loadAbort.abort();
+    }
+    const state = getPlayerRuntimeState(this);
+    const seq = ++state.loadSeq;
     await this.renderer.loadRig(manifest, renderConfig, signal, {
       resolveAssetUrl: this.defaultResolveAssetUrl,
       loadImage: this.defaultLoadImage,
     });
-    if (this.disposed || signal?.aborted) return;
+    if (this.disposed || signal?.aborted || seq !== state.loadSeq) return;
+    const getRendererManifest = (this.renderer as { getManifest?: () => RigManifest | null })
+      .getManifest;
+    if (
+      typeof getRendererManifest === 'function' &&
+      getRendererManifest.call(this.renderer) !== manifest
+    ) {
+      return;
+    }
 
     this.manifest = manifest;
     this.physics.setChains(manifest.physics, manifest.physicsFps);
@@ -452,7 +484,10 @@ export class CuteRigPlayer {
   }
 
   private readonly rafLoop = (nowMs: number): void => {
+    const state = getPlayerRuntimeState(this);
+    const gen = state.rafGen;
     if (!this.playing || this.disposed) return;
+    this.rafId = null;
     const dt = this.lastFrameMs === null ? 1 / 60 : (nowMs - this.lastFrameMs) / 1000;
     this.lastFrameMs = nowMs;
     try {
@@ -460,8 +495,14 @@ export class CuteRigPlayer {
     } catch (err) {
       this.onError?.(err);
     }
-    if (this.playing && !this.disposed && typeof requestAnimationFrame === 'function') {
-      this.rafId = requestAnimationFrame(this.rafLoop);
+    if (
+      gen === state.rafGen &&
+      this.playing &&
+      !this.disposed &&
+      state.rafTick &&
+      typeof requestAnimationFrame === 'function'
+    ) {
+      this.rafId = requestAnimationFrame(state.rafTick);
     }
   };
 
@@ -469,16 +510,28 @@ export class CuteRigPlayer {
     if (this.playing || this.disposed) return;
     this.playing = true;
     this.lastFrameMs = null;
+    const state = getPlayerRuntimeState(this);
+    const gen = ++state.rafGen;
+    const tick = (nowMs: number): void => {
+      if (gen !== state.rafGen) return;
+      this.rafLoop(nowMs);
+    };
+    state.rafTick = tick;
     if (typeof requestAnimationFrame === 'function') {
-      this.rafId = requestAnimationFrame(this.rafLoop);
+      this.rafId = requestAnimationFrame(tick);
     }
   }
 
   public pause(): void {
+    const state = getPlayerRuntimeState(this);
+    state.rafGen += 1;
+    state.rafTick = null;
     this.playing = false;
     this.lastFrameMs = null;
-    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.rafId);
+    if (this.rafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+      }
       this.rafId = null;
     }
   }
