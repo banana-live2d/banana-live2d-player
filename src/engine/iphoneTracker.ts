@@ -492,10 +492,17 @@ export class IPhoneVtsTracker {
       if (seq !== this.requestSeq || probeSeq !== state.probeSeq) {
         return this.status;
       }
+      this.bridgeAvailable = true;
+      if (
+        this.pendingDisconnects > 0 &&
+        this.latestDisconnectSeq === this.requestSeq &&
+        data.connected
+      ) {
+        return this.status;
+      }
       if (!acceptStatusSeq(state, data)) {
         return this.status;
       }
-      this.bridgeAvailable = true;
       this.status = data;
       if (!data.connected) {
         this.resetLiveState();
@@ -595,7 +602,6 @@ export class IPhoneVtsTracker {
     es.addEventListener('error', () => {
       if (this.es !== es) return;
       state.probeSeq += 1;
-      state.statusSeq = null;
       state.needsReprobeOnOpen = true;
       const wasActive =
         this.status.connected ||
@@ -605,6 +611,7 @@ export class IPhoneVtsTracker {
         this.latestPacket !== null;
       this.resetLiveState();
       if (es.readyState === 2) {
+        state.statusSeq = null;
         this.bridgeAvailable = false;
       }
       if (wasActive) {
@@ -633,6 +640,7 @@ export class IPhoneVtsTracker {
 
   public unsubscribe(): void {
     const state = getIphoneRuntimeState(this);
+    this.requestSeq += 1;
     state.probeSeq += 1;
     state.statusSeq = null;
     state.needsReprobeOnOpen = false;
@@ -724,6 +732,7 @@ export class IPhoneVtsTracker {
         if (seq === this.requestSeq && data.ok && data.status) {
           if (acceptStatusSeq(state, data.status)) {
             state.probeSeq += 1;
+            this.resetLiveState();
             this.status = {
               ...data.status,
               connected: false,

@@ -99,6 +99,140 @@ describe('CuteRigPlayer and loader lifecycle hardening', () => {
     player.destroy();
   });
 
+  it('reconciles player manifest when a newer loadManifest throws after an earlier load activated', async () => {
+    const rigA = makeRig('RigA');
+    const rigB = makeRig('RigB');
+    const rigC = makeRig('RigC');
+
+    // Case 1: A resolves before B throws before activating in renderer
+    {
+      const pendingA = new Deferred<void>();
+      const pendingB = new Deferred<void>();
+      let rendererManifest: RigManifest | null = null;
+      const player = new CuteRigPlayer(null, {
+        autoBlink: false,
+        autoBreath: false,
+        cursorFollow: false,
+        renderer: {
+          async loadRig(manifest) {
+            if (manifest === rigA) {
+              rendererManifest = rigA;
+              await pendingA.promise;
+              return;
+            }
+            await pendingB.promise;
+            throw new Error('rig B failed');
+          },
+          getManifest() {
+            return rendererManifest;
+          },
+          updatePartState() {},
+          render() {},
+          dispose() {},
+        } as PlayerRendererLike,
+      });
+
+      const loadA = player.loadManifest(rigA);
+      const loadB = player.loadManifest(rigB);
+      pendingA.resolve();
+      await loadA;
+      expect(player.getManifest()).toBeNull();
+
+      pendingB.reject(new Error('rig B failed'));
+      await expect(loadB).rejects.toThrow('rig B failed');
+      expect(player.getManifest()).toBe(rigA);
+      player.destroy();
+    }
+
+    // Case 2: B throws before A resolves; A reconciles once in-flight count hits 0
+    {
+      const pendingA = new Deferred<void>();
+      const pendingB = new Deferred<void>();
+      let rendererManifest: RigManifest | null = null;
+      const player = new CuteRigPlayer(null, {
+        autoBlink: false,
+        autoBreath: false,
+        cursorFollow: false,
+        renderer: {
+          async loadRig(manifest) {
+            if (manifest === rigA) {
+              rendererManifest = rigA;
+              await pendingA.promise;
+              return;
+            }
+            await pendingB.promise;
+            throw new Error('rig B failed early');
+          },
+          getManifest() {
+            return rendererManifest;
+          },
+          updatePartState() {},
+          render() {},
+          dispose() {},
+        } as PlayerRendererLike,
+      });
+
+      const loadA = player.loadManifest(rigA);
+      const loadB = player.loadManifest(rigB);
+      pendingB.resolve();
+      await expect(loadB).rejects.toThrow('rig B failed early');
+      expect(player.getManifest()).toBeNull();
+
+      pendingA.resolve();
+      await loadA;
+      expect(player.getManifest()).toBe(rigA);
+      player.destroy();
+    }
+
+    // Case 3: B throws while C is still in flight; player waits for C instead of committing A early
+    {
+      const pendingA = new Deferred<void>();
+      const pendingB = new Deferred<void>();
+      const pendingC = new Deferred<void>();
+      let rendererManifest: RigManifest | null = null;
+      const player = new CuteRigPlayer(null, {
+        autoBlink: false,
+        autoBreath: false,
+        cursorFollow: false,
+        renderer: {
+          async loadRig(manifest) {
+            if (manifest === rigA) {
+              rendererManifest = rigA;
+              await pendingA.promise;
+              return;
+            }
+            if (manifest === rigB) {
+              await pendingB.promise;
+              throw new Error('rig B failed');
+            }
+            await pendingC.promise;
+            rendererManifest = rigC;
+          },
+          getManifest() {
+            return rendererManifest;
+          },
+          updatePartState() {},
+          render() {},
+          dispose() {},
+        } as PlayerRendererLike,
+      });
+
+      const loadA = player.loadManifest(rigA);
+      const loadB = player.loadManifest(rigB);
+      const loadC = player.loadManifest(rigC);
+      pendingA.resolve();
+      await loadA;
+      pendingB.resolve();
+      await expect(loadB).rejects.toThrow('rig B failed');
+      expect(player.getManifest()).toBeNull();
+
+      pendingC.resolve();
+      await loadC;
+      expect(player.getManifest()).toBe(rigC);
+      player.destroy();
+    }
+  });
+
   it('aborts in-flight loadRigUrl when a newer loadManifest starts', async () => {
     const rigA = makeRig('RigA');
     const rigB = makeRig('RigB');
@@ -610,6 +744,117 @@ describe('IPhoneVtsTracker hardening', () => {
         const es2 = MockES.instances[MockES.instances.length - 1];
         es2.emit('status', status(true, 1));
         expect(tracker.getStatus().connected).toBe(true);
+      }
+    );
+  });
+
+  it('keeps statusSeq across transient CONNECTING errors and resets it only on CLOSED errors', async () => {
+    await withBrowser(
+      () =>
+        Promise.resolve(
+          new Response(JSON.stringify(status(false, 10)), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        ),
+      async () => {
+        const tracker = new IPhoneVtsTracker();
+        tracker.subscribe({});
+        const es = MockES.instances[0];
+
+        es.emit('status', status(false, 10));
+        expect(tracker.getStatus().connected).toBe(false);
+
+        // Transient CONNECTING (readyState=0) error must keep statusSeq so stale connected events are dropped
+        es.readyState = 0;
+        es.emit('error');
+        es.emit('status', status(true, 9));
+        expect(tracker.getStatus().connected).toBe(false);
+
+        // Permanent CLOSED (readyState=2) error clears statusSeq so a new server epoch is accepted
+        es.readyState = 2;
+        es.emit('error');
+        expect(tracker.isBridgeAvailable()).toBe(false);
+        es.emit('status', status(true, 1));
+        expect(tracker.getStatus().connected).toBe(true);
+      }
+    );
+  });
+
+  it('ignores connected probeBridge during disconnect, resets live packet on disconnect response, and ignores connectPhone after unsubscribe', async () => {
+    const disconnectDeferred = new Deferred<Response>();
+    const connectDeferred = new Deferred<Response>();
+    let probeConnected = true;
+
+    await withBrowser(
+      (url) => {
+        const u = String(url);
+        if (u.includes('/status')) {
+          return Promise.resolve(
+            new Response(JSON.stringify(status(probeConnected, 12)), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          );
+        }
+        if (u.includes('/disconnect')) {
+          return disconnectDeferred.promise;
+        }
+        if (u.includes('/connect')) {
+          return connectDeferred.promise;
+        }
+        return Promise.reject(new Error(`unexpected url: ${u}`));
+      },
+      async () => {
+        const tracker = new IPhoneVtsTracker();
+        tracker.subscribe({});
+        const es = MockES.instances[0];
+        es.emit('status', status(true, 5));
+
+        const disconnectPromise = tracker.disconnectPhone();
+        // probeBridge returning connected=true while disconnect is still in flight must be ignored
+        probeConnected = true;
+        const probeResult = await tracker.probeBridge();
+        expect(probeResult?.connected).toBe(false);
+        expect(tracker.getStatus().connected).toBe(false);
+
+        // Inject a lingering packet directly to verify disconnect response clears live state
+        const raw = tracker as unknown as Record<string, unknown>;
+        raw.latestPacket = {
+          timestamp: Date.now(),
+          hotkey: -1,
+          faceFound: true,
+          rotation: { x: 10, y: 0, z: 0 },
+          position: { x: 0, y: 0, z: 0 },
+          eyeLeft: { x: 0, y: 0, z: 0 },
+          eyeRight: { x: 0, y: 0, z: 0 },
+          blendShapes: {},
+        };
+        raw.lastPacketMs = performance.now();
+
+        disconnectDeferred.resolve(
+          new Response(JSON.stringify({ ok: true, status: status(false, 13) }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        );
+        await disconnectPromise;
+        expect(tracker.getStatus().connected).toBe(false);
+        expect(raw.latestPacket).toBeNull();
+        expect(tracker.step(createDefaultTrackingConfig()).params).toBeNull();
+
+        // In-flight connectPhone resolving after unsubscribe must not re-mark connected=true
+        const connectPromise = tracker.connectPhone('192.168.1.5', 21412);
+        tracker.unsubscribe();
+        connectDeferred.resolve(
+          new Response(JSON.stringify({ ok: true, status: status(true, 14) }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        );
+        const connectResult = await connectPromise;
+        expect(connectResult.connected).toBe(false);
+        expect(tracker.getStatus().connected).toBe(false);
       }
     );
   });

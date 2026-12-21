@@ -114,8 +114,10 @@ function clamp(v: number, lo: number, hi: number): number {
 
 interface PlayerRuntimeState {
   loadSeq: number;
+  inFlightLoads: number;
   rafGen: number;
   rafTick: ((nowMs: number) => void) | null;
+  loadRenderConfigs: WeakMap<RigManifest, CharacterRenderConfig | undefined>;
 }
 
 const playerRuntimeStates = new WeakMap<CuteRigPlayer, PlayerRuntimeState>();
@@ -123,10 +125,27 @@ const playerRuntimeStates = new WeakMap<CuteRigPlayer, PlayerRuntimeState>();
 function getPlayerRuntimeState(player: CuteRigPlayer): PlayerRuntimeState {
   let state = playerRuntimeStates.get(player);
   if (!state) {
-    state = { loadSeq: 0, rafGen: 0, rafTick: null };
+    state = {
+      loadSeq: 0,
+      inFlightLoads: 0,
+      rafGen: 0,
+      rafTick: null,
+      loadRenderConfigs: new WeakMap(),
+    };
     playerRuntimeStates.set(player, state);
   }
   return state;
+}
+
+function getActiveRendererManifest(renderer: PlayerRendererLike): {
+  supported: boolean;
+  manifest: RigManifest | null;
+} {
+  const getManifest = (renderer as { getManifest?: () => RigManifest | null }).getManifest;
+  if (typeof getManifest !== 'function') {
+    return { supported: false, manifest: null };
+  }
+  return { supported: true, manifest: getManifest.call(renderer) };
 }
 
 /**
@@ -289,35 +308,67 @@ export class CuteRigPlayer {
     }
     const state = getPlayerRuntimeState(this);
     const seq = ++state.loadSeq;
-    await this.renderer.loadRig(manifest, renderConfig, signal, {
-      resolveAssetUrl: this.defaultResolveAssetUrl,
-      loadImage: this.defaultLoadImage,
-    });
-    if (this.disposed || signal?.aborted || seq !== state.loadSeq) return;
-    const getRendererManifest = (this.renderer as { getManifest?: () => RigManifest | null })
-      .getManifest;
-    if (
-      typeof getRendererManifest === 'function' &&
-      getRendererManifest.call(this.renderer) !== manifest
-    ) {
+    state.inFlightLoads += 1;
+    state.loadRenderConfigs.set(manifest, renderConfig);
+    let loadError: unknown;
+    let failed = false;
+    try {
+      await this.renderer.loadRig(manifest, renderConfig, signal, {
+        resolveAssetUrl: this.defaultResolveAssetUrl,
+        loadImage: this.defaultLoadImage,
+      });
+    } catch (err) {
+      failed = true;
+      loadError = err;
+    } finally {
+      state.inFlightLoads -= 1;
+    }
+    if (this.disposed) {
+      if (failed) throw loadError;
       return;
     }
 
-    this.manifest = manifest;
-    this.physics.setChains(manifest.physics, manifest.physicsFps);
-    this.physics.setHairTuning(renderConfig?.hairPhysics);
-    this.physics.setHeadRange(manifest.headRange);
+    const active = getActiveRendererManifest(this.renderer);
+    let targetManifest: RigManifest;
+    let targetRenderConfig: CharacterRenderConfig | undefined;
+    if (!failed && !signal?.aborted && seq === state.loadSeq) {
+      if (active.supported && active.manifest !== manifest) return;
+      targetManifest = manifest;
+      targetRenderConfig = renderConfig;
+    } else if (
+      state.inFlightLoads === 0 &&
+      active.supported &&
+      active.manifest !== null &&
+      active.manifest !== this.manifest
+    ) {
+      targetManifest = active.manifest;
+      targetRenderConfig = state.loadRenderConfigs.get(active.manifest);
+    } else {
+      if (failed) throw loadError;
+      return;
+    }
+
+    this.manifest = targetManifest;
+    this.physics.setChains(targetManifest.physics, targetManifest.physicsFps);
+    this.physics.setHairTuning(targetRenderConfig?.hairPhysics);
+    this.physics.setHeadRange(targetManifest.headRange);
     this.physics.reset();
 
     const states: Record<string, { visible: boolean; opacity: number }> = {};
-    for (const part of manifest.parts) {
+    for (const part of targetManifest.parts) {
       states[part.id] = { visible: part.visible, opacity: part.opacity };
     }
     this.partStates = states;
     this.activeExpressionId = null;
     this.expressionTarget = {};
     this.expressionCurrent = {};
-    this.step(0);
+    try {
+      this.step(0);
+    } catch (stepErr) {
+      if (!failed) throw stepErr;
+      this.onError?.(stepErr);
+    }
+    if (failed) throw loadError;
   }
 
   public getManifest(): RigManifest | null {
