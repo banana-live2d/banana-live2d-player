@@ -306,6 +306,9 @@ export declare class Live2DWebGLRenderer {
   private backHairWarpDy;
   private skirtWarpDx;
   private skirtWarpDy;
+  private skirtSwayRowDiff;
+  private hasSkirtSway2;
+  private fSkirtSway2;
   private warpOut;
   private readonly xy;
   private readonly roundedVowelScratch;
@@ -797,6 +800,7 @@ export { DEFAULT_PHYSICS_CHAINS }
 export { EXPRESSION_PRESETS }
 export { ExpressionPreset }
 export { EyeGazeConfig }
+export { FaceTurnHairModel }
 export { FaceTurnPlace }
 export { FaceTurnShape }
 export { FeaturePlace }
@@ -827,6 +831,7 @@ export { PitchTriple }
 export { RenderOptions }
 export { RigBustConfig }
 export { RigCapabilities }
+export { RigFaceTurnConfig }
 export { RigHeadRangeConfig }
 export { RigJawMeshConfig }
 export { ParsedRigManifest as RigManifest }

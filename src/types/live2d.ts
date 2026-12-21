@@ -62,6 +62,7 @@ export type ParamId =
   | 'ParamEyeJellyY'
   | 'ParamLashWiggle'
   | 'ParamSkirtSway'
+  | 'ParamSkirtSway2'
   | 'ParamRibbonSway'
   | 'ParamTailSway'
   | 'ParamBustX'
@@ -1117,6 +1118,17 @@ export const PARAM_DEFINITIONS: ParamDefinition[] = [
     max: 1,
     defaultValue: 0,
     step: 0.01,
+  },
+  {
+    id: 'ParamSkirtSway2',
+    label: 'Skirt Hem',
+    labelZh: '裙摆下沿',
+    group: 'physics',
+    min: -1.5,
+    max: 1.5,
+    defaultValue: 0,
+    step: 0.01,
+    readOnlyPhysics: true,
   },
 ];
 

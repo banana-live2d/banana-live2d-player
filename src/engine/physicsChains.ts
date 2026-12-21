@@ -300,14 +300,17 @@ export const DEFAULT_PHYSICS_CHAINS: readonly PhysicsChainSpec[] = [
   },
   {
     id: 'skirt',
-    nodes: [node(1.45, 0.95, 4.3, 32, 1.05)],
+    nodes: [node(1.45, 0.95, 4.3, 32, 1.05), node(1.85, 1.15, 3.4, 24, 1.2)],
     angle: [...bodyTilt(1), s('breeze2', 0.65)],
     move: clothMove(1),
     springs: 'user',
     stiffness: 0.9,
     damping: 1,
     intensity: 'cloth',
-    outputs: [{ param: 'ParamSkirtSway', node: 0 }],
+    outputs: [
+      { param: 'ParamSkirtSway', node: 0 },
+      { param: 'ParamSkirtSway2', node: 1 },
+    ],
   },
   {
     id: 'ribbon',

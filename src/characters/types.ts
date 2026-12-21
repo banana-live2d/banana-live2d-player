@@ -489,21 +489,33 @@ export interface RigMouthProfile {
   readonly fallbackJawGain?: number;
 }
 
+/** Hair and headwear projection model for procedural head turns (`rig.json` `faceTurn.hairModel`). */
+export type FaceTurnHairModel = 'keyform' | 'analytic';
+
+/** Procedural head-turn configuration (`rig.json` `faceTurn`). */
+export interface RigFaceTurnConfig {
+  readonly chinHeight: number;
+  readonly neckJoin?: readonly [number, number];
+  /** Per-character shaping of the procedural head turn; omitted fields keep the defaults. */
+  readonly shape?: FaceTurnShape;
+  /** Moves the eyes, nose and mouth as whole pieces over the head angles. */
+  readonly place?: FaceTurnPlace;
+  /**
+   * Takes the waves out of the turned face's outline from cheek to chin: how far along the line
+   * the fit looks either way, in eye spans. Left out, the outline stays as the turn gives it.
+   */
+  readonly fairOutline?: number;
+  /**
+   * Hair and headwear projection model on procedural head turns. Omitted / `'keyform'` keeps the
+   * legacy keyform tables; `'analytic'` unifies all head-attached roles on a single fold-free
+   * analytic `HeadSolid` + `RearHair` surface.
+   */
+  readonly hairModel?: FaceTurnHairModel;
+}
+
 /** Normalized schema-2 RigManifest with guaranteed pixel-space anchors and part pivots. */
 export interface ParsedRigManifest {
-  readonly faceTurn?: {
-    readonly chinHeight: number;
-    readonly neckJoin?: readonly [number, number];
-    /** Per-character shaping of the procedural head turn; omitted fields keep the defaults. */
-    readonly shape?: FaceTurnShape;
-    /** Moves the eyes, nose and mouth as whole pieces over the head angles. */
-    readonly place?: FaceTurnPlace;
-    /**
-     * Takes the waves out of the turned face's outline from cheek to chin: how far along the line
-     * the fit looks either way, in eye spans. Left out, the outline stays as the turn gives it.
-     */
-    readonly fairOutline?: number;
-  };
+  readonly faceTurn?: RigFaceTurnConfig;
   readonly headRange?: RigHeadRangeConfig;
   /**
    * How much of a head tilt (ParamAngleZ) long hair below the neck takes back as it hangs, 0 to

@@ -296,6 +296,22 @@ interface HeadSolid {
   hairRoundness?: number;
 }
 
+// Auto-synthesized dimensionless eye-span analytic HeadSolid + RearHair parameters (`hairModel: 'analytic'`).
+const ANALYTIC_A = 1.55;
+const ANALYTIC_B = 1.85;
+const ANALYTIC_D = 0.85;
+const ANALYTIC_HAIR_ROUNDNESS = 0.55;
+const ANALYTIC_PITCH_RAD = 0.295;
+const ANALYTIC_NECK_U_FULL = 0.035;
+const ANALYTIC_PIVOT_U_FULL = 0.075;
+const ANALYTIC_REAR_DEPTH = 0.65;
+const ANALYTIC_FRONT_DECAY = 1.8;
+const ANALYTIC_BACK_DECAY = 2.2;
+const ANALYTIC_CROWN_BLEND_TOP = -0.1;
+const ANALYTIC_CROWN_BLEND_BOT = 0.4;
+
+type MutableFaceTurnShape = { -readonly [K in keyof Required<FaceTurnShape>]: number };
+
 export class SkullSurface {
   chin = 1;
   mouth = 0.6;
@@ -331,7 +347,10 @@ export class SkullSurface {
   behind = false;
   /** Share of its level turn the crown keeps while looking up (0: the measured corner). */
   crownUp = 0;
-  private shape: Required<FaceTurnShape> = DEFAULT_FACE_TURN_SHAPE;
+  /** True when `faceTurn.hairModel === 'analytic'` routes all head roles through one analytic surface. */
+  analytic = false;
+  private readonly shapeBuf: MutableFaceTurnShape = { ...DEFAULT_FACE_TURN_SHAPE };
+  private shape: Required<FaceTurnShape> = this.shapeBuf;
   /** Sideways shift of the face toward the turn, in span units. */
   pivotU = 0;
   /** Sideways shift the neck gives the whole head, in span units. */
@@ -339,6 +358,25 @@ export class SkullSurface {
   /** Vertical shift the neck gives the whole head when it pitches, in span units. */
   neckV = 0;
   private readonly hair = { du: 0, dv: 0 };
+  private readonly rearBuf = { du: 0, dv: 0 };
+  private readonly analyticSolid: HeadSolid & { hairRoundness: number } = {
+    u: 0,
+    v: 0,
+    a: ANALYTIC_A,
+    b: ANALYTIC_B,
+    d: ANALYTIC_D,
+    turn: TURN_RAD,
+    up: ANALYTIC_PITCH_RAD,
+    down: ANALYTIC_PITCH_RAD,
+    neck: ANALYTIC_NECK_U_FULL + ANALYTIC_PIVOT_U_FULL,
+    neckUp: 0,
+    neckDown: 0,
+    hat: null,
+    back: 0,
+    rearGain: 1,
+    faceDepth: 0,
+    hairRoundness: ANALYTIC_HAIR_ROUNDNESS,
+  };
   solid: HeadSolid | null = null;
   private readonly cheeks = new FaceProjection();
   readonly rear = new RearHair();
@@ -581,7 +619,10 @@ export class SkullSurface {
 
   prepare(m: RigManifest, span: number, yaw: number, pitch: number): void {
     this.active = span > 0;
-    if (!this.active) return;
+    if (!this.active) {
+      this.analytic = false;
+      return;
+    }
     const [a, b] = m.eyeLCenter,
       [d, e] = m.eyeRCenter;
     this.cx = (a + d) / 2;
@@ -591,7 +632,9 @@ export class SkullSurface {
     this.c = Math.cos(angle);
     this.s = Math.sin(angle);
     this.chin = m.faceTurn?.chinHeight ?? 1;
-    this.shape = { ...DEFAULT_FACE_TURN_SHAPE, ...m.faceTurn?.shape };
+    Object.assign(this.shapeBuf, DEFAULT_FACE_TURN_SHAPE);
+    if (m.faceTurn?.shape) Object.assign(this.shapeBuf, m.faceTurn.shape);
+    this.shape = this.shapeBuf;
     this.mouth = Math.max(
       0.35,
       ((m.mouthCenter[1] - this.cy) * this.c - (m.mouthCenter[0] - this.cx) * this.s) / span
@@ -607,7 +650,29 @@ export class SkullSurface {
     this.cosX = 1 - (1 - TURN_SQUEEZE) * turn;
     this.sinY = Math.sin(lift);
     this.cosY = Math.cos(lift);
+    this.analytic = m.faceTurn?.hairModel === 'analytic';
+    if (this.analytic) {
+      this.prepareAnalytic();
+    } else if (this.solid === this.analyticSolid) {
+      this.solid = null;
+      this.rear.prepare(0, 0, 0, 0);
+    }
     this.preparePlace(m.faceTurn?.place);
+  }
+
+  /** Prepares the preallocated analytic HeadSolid + RearHair with zero per-frame allocation. */
+  private prepareAnalytic(): void {
+    const s = this.analyticSolid;
+    const yaw = this.yaw;
+    const pitch = this.pitch;
+    const nod = (pitch > 0 ? s.up : s.down) * pitch;
+    this.turnCos = Math.cos(s.turn * yaw);
+    this.turnSin = Math.sin(s.turn * yaw);
+    this.nodDrop = 1 - Math.cos(nod);
+    this.nodSin = Math.sin(nod);
+    this.carryYaw = s.neck * yaw;
+    this.solid = s;
+    this.rear.prepare(ANALYTIC_REAR_DEPTH, yaw, pitch, s.turn);
   }
 
   /** Rotate a canvas-space neck shift (px) into the eye-line (u, v) frame (spans). */
@@ -922,18 +987,133 @@ export class SkullSurface {
 
   /** offset() for the same pitch with the head facing forward. */
   private offsetLevel(u: number, v: number, role: RigRole): void {
-    const { sinX, cosX, yaw } = this;
+    const { sinX, cosX, yaw, turnCos, turnSin, carryYaw } = this;
     this.sinX = 0;
     this.cosX = 1;
     this.yaw = 0;
+    this.turnCos = 1;
+    this.turnSin = 0;
+    this.carryYaw = 0;
     this.offset(u, v, role, false);
     this.sinX = sinX;
     this.cosX = cosX;
     this.yaw = yaw;
+    this.turnCos = turnCos;
+    this.turnSin = turnSin;
+    this.carryYaw = carryYaw;
+  }
+
+  /** Unified fold-free analytic `(u, v, z)` projection for all head-attached hair/headwear roles. */
+  private analyticOffset(u: number, v: number, role: RigRole, kind: HairKind | null): void {
+    const s = this.analyticSolid;
+    const anchored = !Number.isNaN(this.anchorU);
+    if (anchored) {
+      u = this.anchorU;
+      v = this.anchorV;
+    }
+    const h = Math.max(0, s.v - v);
+    if (role === Role.BUTTERFLY) {
+      const z = !Number.isNaN(this.anchorDepth)
+        ? this.anchorDepth
+        : -0.22 * rimDepth((u - s.u) / s.a, h / s.b);
+      this.solidOffset(s, u, v, z);
+      this.du = this.hair.du - this.neckU;
+      this.dv = this.hair.dv - this.neckV + this.foreheadDrop(v);
+      if (this.shape.pitchExtra) this.dv += this.pitchTurn(v, z);
+      return;
+    }
+    if (
+      anchored ||
+      role === Role.CAT_EAR ||
+      role === Role.HEAD_FIN ||
+      role === Role.AHOGE ||
+      role === Role.MAID_HEADDRESS ||
+      role === Role.PROP_HEAD
+    ) {
+      const z =
+        anchored && !Number.isNaN(this.anchorDepth)
+          ? this.anchorDepth
+          : s.d * frontDepth((u - s.u) / s.a, h / s.b, s.hairRoundness);
+      this.solidOffset(s, u, v, z);
+      this.du = this.hair.du - this.neckU;
+      this.dv = this.hair.dv - this.neckV + this.foreheadDrop(v);
+      if (this.shape.pitchExtra) {
+        this.dv += this.pitchTurn(Math.min(v, 0.6), 0.6 * this.smooth((v + 1.6) / 1.2));
+      }
+      return;
+    }
+    const vJaw = 0.85 * this.chin;
+    if (role === Role.HAIR_BANGS || role === Role.HAIR_SIDE) {
+      const z = s.d * frontDepth((u - s.u) / s.a, h / s.b, s.hairRoundness);
+      this.solidOffset(s, u, v, z);
+      const below = Math.max(0, v - vJaw);
+      const w =
+        below > 0 ? 1 / (1 + (below / ANALYTIC_FRONT_DECAY) * (below / ANALYTIC_FRONT_DECAY)) : 1;
+      const S = this.shape;
+      const tilt =
+        -this.sinX *
+        (S.tiltLevel + S.tiltDown * Math.max(0, -this.sinY) - S.tiltUp * Math.max(0, this.sinY));
+      const ru = u;
+      const rv = v + 0.35;
+      const cr = Math.cos(tilt);
+      const sr = Math.sin(tilt);
+      const rollDu = (ru * (cr - 1) - rv * sr) * w;
+      const rollDv = (ru * sr + rv * (cr - 1)) * w;
+      this.du = this.hair.du * w + rollDu - this.neckU;
+      this.dv = this.hair.dv * w + rollDv - this.neckV;
+      if (kind === 'side' && S.sideHairNear) {
+        const nearSide = this.smooth((-u * Math.sign(this.yaw) - 0.2) / 0.4);
+        this.du -= S.sideHairNear * this.yaw * nearSide * w;
+      }
+      this.dv += this.foreheadDrop(v);
+      if (S.pitchExtra) {
+        const front = role === Role.HAIR_BANGS ? 0.6 * this.smooth((v + 1.6) / 1.2) : 0.15;
+        this.dv += this.pitchTurn(Math.min(v, 0.6), front) * w;
+      }
+      return;
+    }
+    // BACK_HAIR_WARP, HAIR_BACK_STRAND, un-swung TWINTAIL:
+    // Blend crown solidOffset(rear rimDepth) (v <= -0.1) into RearHair.offset(u, v) (v >= 0.4)
+    // via smoothstep01(-0.1, 0.4, v) so depth and carryYaw transition C^1-smoothly with zero jump.
+    const t = smoothstep01(ANALYTIC_CROWN_BLEND_TOP, ANALYTIC_CROWN_BLEND_BOT, v);
+    let du = 0;
+    let dv = 0;
+    if (t < 1) {
+      const z = -ANALYTIC_REAR_DEPTH * rimDepth((u - s.u) / s.a, h / s.b);
+      this.solidOffset(s, u, v, z);
+      du = this.hair.du;
+      dv = this.hair.dv;
+    }
+    if (t > 0) {
+      this.rear.offset(u, v, this.rearBuf);
+      if (t >= 1) {
+        du = this.rearBuf.du;
+        dv = this.rearBuf.dv;
+      } else {
+        du += (this.rearBuf.du - du) * t;
+        dv += (this.rearBuf.dv - dv) * t;
+      }
+    }
+    const below = Math.max(0, v - vJaw);
+    const w =
+      below > 0 ? 1 / (1 + (below / ANALYTIC_BACK_DECAY) * (below / ANALYTIC_BACK_DECAY)) : 1;
+    this.du = du * w - this.neckU;
+    this.dv = dv * w - this.neckV + this.foreheadDrop(v);
+    if (this.shape.pitchExtra) {
+      this.dv += this.pitchTurn(Math.min(v, 0.6), -0.15) * w;
+    }
   }
 
   private offset(u: number, v: number, role: RigRole, feature: boolean): void {
     const kind = hairKindOf(role);
+    if (
+      this.analytic &&
+      this.solid === this.analyticSolid &&
+      (kind !== null || role === Role.BUTTERFLY || !Number.isNaN(this.anchorU))
+    ) {
+      this.analyticOffset(u, v, role, kind);
+      return;
+    }
     if (kind) {
       const anchored = !Number.isNaN(this.anchorU);
       if (anchored) {
@@ -1237,9 +1417,23 @@ export class SkullSurface {
       // so it never shows past the crown.
       const under = this.smooth((-0.95 - v) / 0.65);
       if (under > 0) {
-        hairKeyformOffset(HAIR_KEYFORMS.bangs, u, v, this.yaw, this.pitch, this.hair);
-        du += (this.hair.du - this.neckU - du) * under;
-        dv += (this.hair.dv - this.neckV - dv) * under;
+        if (this.analytic && this.solid === this.analyticSolid) {
+          const s = this.analyticSolid;
+          const fh = Math.max(0, s.v - v);
+          const zFront = s.d * frontDepth((u - s.u) / s.a, fh / s.b, s.hairRoundness);
+          this.solidOffset(s, u, v, zFront);
+          const cr = Math.cos(tilt);
+          const sr = Math.sin(tilt);
+          const rv = v + 0.35;
+          const fDu = this.hair.du + (u * (cr - 1) - rv * sr) - this.neckU;
+          const fDv = this.hair.dv + (u * sr + rv * (cr - 1)) - this.neckV;
+          du += (fDu - du) * under;
+          dv += (fDv - dv) * under;
+        } else {
+          hairKeyformOffset(HAIR_KEYFORMS.bangs, u, v, this.yaw, this.pitch, this.hair);
+          du += (this.hair.du - this.neckU - du) * under;
+          dv += (this.hair.dv - this.neckV - dv) * under;
+        }
       }
     }
     if (this.shape.lowerDown && v > 0.1 && role !== Role.EAR) {

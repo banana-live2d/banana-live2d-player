@@ -35,6 +35,7 @@ export const MIRROR_NEGATE: ReadonlySet<string> = new Set([
   'ParamHairBackOut2',
   'ParamAhoge',
   'ParamSkirtSway',
+  'ParamSkirtSway2',
   'ParamRibbonSway',
   ...extraMirrorChannels,
   'ParamTailSway',

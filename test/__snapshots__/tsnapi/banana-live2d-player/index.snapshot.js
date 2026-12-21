@@ -151,6 +151,9 @@ export class Live2DWebGLRenderer {
   backHairWarpDy
   skirtWarpDx
   skirtWarpDy
+  skirtSwayRowDiff
+  hasSkirtSway2
+  fSkirtSway2
   warpOut
   xy
   roundedVowelScratch

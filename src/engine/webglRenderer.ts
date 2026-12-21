@@ -963,6 +963,17 @@ function sampleVertexBlends(part: LoadedPart): void {
   part.vertexOffset = new Float32Array(n);
 }
 
+function hasSkirtSway2Output(chains: readonly PhysicsChainSpec[] | null | undefined): boolean {
+  if (!chains) return true;
+  for (let i = 0; i < chains.length; i++) {
+    const outputs = chains[i].outputs;
+    for (let j = 0; j < outputs.length; j++) {
+      if (outputs[j].param === 'ParamSkirtSway2') return true;
+    }
+  }
+  return false;
+}
+
 function dynamicPendantDriver(manifest: RigManifest, p: ParamValues): number {
   const explicit = p.ParamHeadPendant ?? 0;
   if (explicit !== 0) return explicit;
@@ -1064,6 +1075,9 @@ export class Live2DWebGLRenderer {
   private backHairWarpDy = new Float32Array(16);
   private skirtWarpDx = new Float32Array(16);
   private skirtWarpDy = new Float32Array(16);
+  private skirtSwayRowDiff = new Float32Array(4);
+  private hasSkirtSway2 = true;
+  private fSkirtSway2 = 0;
   private warpOut = new Float32Array(2);
   /** Scratch point for helpers that hand back a position (float32, like the vertex buffers). */
   private readonly xy = new Float32Array(2);
@@ -1482,6 +1496,7 @@ export class Live2DWebGLRenderer {
       p.bufferDirty = true;
     }
     this.manifest = incomingManifest;
+    this.hasSkirtSway2 = hasSkirtSway2Output(incomingManifest.physics);
     this.mouthProfile = resolveMouthProfile(incomingManifest.mouth);
     this.fTeethHingeV = incomingManifest.mouth?.hingeV ?? 0.22;
     this.renderConfig = entry.renderConfig;
@@ -4152,17 +4167,22 @@ export class Live2DWebGLRenderer {
     // Leave room for tracking sources that already drive the body channels.
     this.neckJoin = manifest.faceTurn?.neckJoin;
     this.skull.prepare(manifest, this.poseSpan, this.fTurnX, this.fTurnY);
-    const hs = this.renderConfig.headSolid;
-    this.skull.solid = hs && this.poseSpan ? this.skull.solidFrom(hs) : null;
-    const depth = this.renderConfig.backHairGlobe?.drapeDepth;
-    this.skull.rear.prepare(
-      this.skull.solid && depth ? depth / this.poseSpan : 0,
-      this.fTurnX,
-      this.fTurnY,
-      this.skull.solid?.turn ?? 0
-    );
-    this.skull.crownUp = this.renderConfig.hairRootPin?.arc ? CROWN_UP_TURN : 0;
     this.skull.profile = this.faceProfileFor(manifest);
+    const hs = this.renderConfig.headSolid;
+    if (hs && this.poseSpan) {
+      this.skull.solid = this.skull.solidFrom(hs);
+      const depth = this.renderConfig.backHairGlobe?.drapeDepth;
+      this.skull.rear.prepare(
+        depth ? depth / this.poseSpan : 0,
+        this.fTurnX,
+        this.fTurnY,
+        this.skull.solid.turn
+      );
+    } else if (!this.skull.analytic || !this.poseSpan) {
+      this.skull.solid = null;
+      this.skull.rear.prepare(0, this.fTurnX, this.fTurnY, 0);
+    }
+    this.skull.crownUp = this.renderConfig.hairRootPin?.arc ? CROWN_UP_TURN : 0;
     this.skull.eyeEnds = this.eyeEndsFor();
     this.shoulderLift =
       this.poseSpan *
@@ -4489,16 +4509,26 @@ export class Live2DWebGLRenderer {
     );
     this.skirtWarpDx.fill(0);
     this.skirtWarpDy.fill(0);
-    const sway1 = p.ParamSkirtSway * 16;
-    const sway2 = p.ParamSkirtSway * 34;
-    const flare = Math.abs(p.ParamSkirtSway) * 15 + this.fBreath * 4.0;
+    const skirtS1 = p.ParamSkirtSway;
+    const skirtS2 = this.hasSkirtSway2 ? p.ParamSkirtSway2 : skirtS1;
+    this.fSkirtSway2 = skirtS2;
+    const sLag = skirtS2 - skirtS1;
+    const m2 = Math.sqrt(skirtS2 * skirtS2 + 0.0225) - 0.15;
+    const flareSway = 12 * skirtS2 * skirtS2 + 6 * m2;
+    const flare = flareSway + this.fBreath * 4.0;
     for (let c = 0; c < 4; c++) {
       const side = (c - 1.5) / 1.5;
-      this.skirtWarpDx[4 + c] = sway1 * 0.45 + side * flare * 0.25;
-      this.skirtWarpDx[8 + c] = sway1 * 0.95 + side * flare * 0.65;
-      this.skirtWarpDx[12 + c] = sway2 + side * flare;
-      this.skirtWarpDy[8 + c] = -Math.abs(sway1) * 0.12 - side * p.ParamSkirtSway * 3.5;
-      this.skirtWarpDy[12 + c] = -Math.abs(sway2) * 0.18 - side * p.ParamSkirtSway * 6.0;
+      const lee = 1 + 0.22 * Math.max(0, side * skirtS2);
+      const pleat = (c % 2 === 0 ? 1 : -1) * 2.4 * sLag * (c === 1 || c === 2 ? 1 : 0.35);
+      const dx2Sway = 16.5 * skirtS1 + 4.5 * skirtS2 + side * flareSway * 0.65 + pleat;
+      const dx3Sway = 12 * skirtS1 + 24 * skirtS2 + side * flareSway * lee + 1.5 * pleat;
+      this.skirtWarpDx[4 + c] = 7.2 * skirtS1 + side * flare * 0.25;
+      this.skirtWarpDx[8 + c] = 16.5 * skirtS1 + 4.5 * skirtS2 + side * flare * 0.65 + pleat;
+      this.skirtWarpDx[12 + c] = 12 * skirtS1 + 24 * skirtS2 + side * flare * lee + 1.5 * pleat;
+      this.skirtWarpDy[4 + c] = -0.8 * skirtS1 * skirtS1;
+      this.skirtWarpDy[8 + c] = -2.2 * skirtS1 * skirtS1 - side * skirtS1 * 3.5;
+      this.skirtWarpDy[12 + c] = -5.8 * skirtS2 * skirtS2 - side * skirtS2 * 6.0;
+      this.skirtSwayRowDiff[c] = dx3Sway - dx2Sway;
     }
   }
 
@@ -5517,17 +5547,28 @@ export class Live2DWebGLRenderer {
             // petticoats and the apron follow the same pose.
             if (anchors.hasSkirtBounds) {
               const su = Math.max(0, Math.min(1, (bx0 - anchors.skirtX) / anchors.skirtW));
-              const sv = Math.max(0, Math.min(1, (by0 - anchors.skirtY) / anchors.skirtH));
+              const svRaw = (by0 - anchors.skirtY) / anchors.skirtH;
+              const sv = Math.max(0, Math.min(1, svRaw));
               evalCubicWarpDeltaInto(su, sv, this.skirtWarpDx, this.skirtWarpDy, this.warpOut);
-              const panelMult = part.isSkirtPanel ? 1 + strandLag * 0.35 : 1.0;
-              x += this.warpOut[0] * panelMult;
-              y += this.warpOut[1];
-              if (part.isBackLayer) {
-                const tailSpan = Math.max(1, b.y + b.h - (anchors.skirtY + anchors.skirtH));
-                const extraV = Math.max(0, (by0 - (anchors.skirtY + anchors.skirtH)) / tailSpan);
-                x += p.ParamSkirtSway * 14 * extraV;
-                y -= Math.abs(p.ParamSkirtSway) * 3.5 * extraV;
+              let dxSkirt = this.warpOut[0];
+              let dySkirt = this.warpOut[1];
+              if (svRaw > 1) {
+                const o = svRaw - 1;
+                const e = o / (1 + 0.45 * o);
+                const s2 = this.fSkirtSway2;
+                const dRow = evalBezierPath1D(
+                  su,
+                  this.skirtSwayRowDiff[0],
+                  this.skirtSwayRowDiff[1],
+                  this.skirtSwayRowDiff[2],
+                  this.skirtSwayRowDiff[3]
+                );
+                dxSkirt += e * (0.9 * dRow + 14 * s2);
+                dySkirt -= e * (4.2 * s2 * s2 + 2.5 * (2 * su - 1) * s2);
               }
+              const panelMult = part.isSkirtPanel ? 1 + strandLag * 0.35 : 1.0;
+              x += dxSkirt * panelMult;
+              y += dySkirt;
               if (part.isSkirtRibbon) {
                 const tipPow = v * Math.sqrt(v);
                 x += p.ParamRibbonSway * 10 * tipPow;

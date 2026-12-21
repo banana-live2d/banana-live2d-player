@@ -13,6 +13,7 @@ import { resolveEffectiveGripMode, resolveGripOrder } from '../engine/gripBindin
 import { resolvePartZAnchors } from '../engine/zAnchor.ts';
 import type {
   CharacterId,
+  FaceTurnHairModel,
   FaceTurnShape,
   FaceTurnPlace,
   FeaturePlace,
@@ -20,6 +21,7 @@ import type {
   ParsedRigManifest,
   RigBustConfig,
   RigCapabilities,
+  RigFaceTurnConfig,
   RigHeadRangeConfig,
   RigJawMeshConfig,
   RigMouthProfile,
@@ -2222,7 +2224,17 @@ export function parseRigManifest(
     throw new Error(`rig.json canvas dimensions exceed limit (${options.maxCanvasDim}px)`);
   }
 
-  const faceTurn =
+  let faceTurnHairModel: FaceTurnHairModel | undefined;
+  if (isRecord(raw.faceTurn) && raw.faceTurn.hairModel !== undefined) {
+    if (raw.faceTurn.hairModel !== 'keyform' && raw.faceTurn.hairModel !== 'analytic') {
+      throw new Error(
+        `Invalid faceTurn.hairModel "${String(raw.faceTurn.hairModel)}" in rig.json (expected "keyform" or "analytic")`
+      );
+    }
+    faceTurnHairModel = raw.faceTurn.hairModel;
+  }
+
+  const faceTurn: RigFaceTurnConfig | undefined =
     isRecord(raw.faceTurn) &&
     typeof raw.faceTurn.chinHeight === 'number' &&
     raw.faceTurn.chinHeight >= 0.5 &&
@@ -2239,6 +2251,9 @@ export function parseRigManifest(
             raw.faceTurn.fairOutline > 0 && {
               fairOutline: Math.min(1, raw.faceTurn.fairOutline),
             }),
+          ...(faceTurnHairModel !== undefined && {
+            hairModel: faceTurnHairModel,
+          }),
         }
       : undefined;
 

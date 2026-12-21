@@ -276,6 +276,6 @@ describe('studio runtime upgrades in banana-live2d-player', () => {
 
 it('parameters added later keep the place of the older ones', () => {
   const ids = PARAM_DEFINITIONS.map((d) => d.id);
-  expect(ids.slice(-3)).toEqual(['ParamEyeHeart', 'ParamPose', 'ParamPoseB']);
+  expect(ids.slice(-4)).toEqual(['ParamEyeHeart', 'ParamPose', 'ParamPoseB', 'ParamSkirtSway2']);
   expect(new Set(ids).size).toBe(ids.length);
 });
