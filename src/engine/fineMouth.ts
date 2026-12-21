@@ -365,7 +365,7 @@ export function computePoutBlend(
   poutKeep: number,
   hasVisiblePout: boolean
 ): number {
-  if (!hasVisiblePout) return 0;
+  if (!hasVisiblePout || !Number.isFinite(poutDriver) || !Number.isFinite(poutKeep)) return 0;
   const x = Math.max(0, Math.min(1, (poutDriver - 0.36) / (0.5 - 0.36)));
   const smooth = x * x * (3 - 2 * x);
   return smooth * unit(poutKeep);
@@ -386,6 +386,7 @@ export function computeMouthScaleX(
 ): number {
   const raw = 0.86 + mouthForm * 0.28 - mouthFunnel * 0.32 - mouthPucker * 0.38 + fineDelta;
   const minScale = hasVisiblePout ? 0.25 : 0.44;
+  if (!Number.isFinite(raw)) return Math.max(minScale, Math.min(1.45, 0.86));
   return Math.max(minScale, Math.min(1.45, raw));
 }
 

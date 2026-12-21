@@ -31,11 +31,23 @@ export function paintedCells(
   for (let i = 0; i < grid.length; i += 6) {
     const tl = 2 * grid[i],
       br = 2 * grid[i + 5];
-    const x0 = Math.max(0, Math.floor(((uv[tl] - mx) * w) / 8));
-    const y0 = Math.max(0, Math.floor(((uv[tl + 1] - my) * h) / 8)) * stride;
-    const x1 = Math.min(stride - 1, Math.ceil(((uv[br] + mx) * w) / 8));
-    const y1 = Math.min(rows - 1, Math.ceil(((uv[br + 1] + my) * h) / 8)) * stride;
-    if (table[y1 + x1] + table[y0 + x0] > table[y1 + x0] + table[y0 + x1]) {
+    let x0 = Math.max(0, Math.min(stride - 1, Math.floor(((uv[tl] - mx) * w) / 8)));
+    let y0 = Math.max(0, Math.min(rows - 1, Math.floor(((uv[tl + 1] - my) * h) / 8)));
+    let x1 = Math.max(0, Math.min(stride - 1, Math.ceil(((uv[br] + mx) * w) / 8)));
+    let y1 = Math.max(0, Math.min(rows - 1, Math.ceil(((uv[br + 1] + my) * h) / 8)));
+    if (x0 > x1) {
+      const t = x0;
+      x0 = x1;
+      x1 = t;
+    }
+    if (y0 > y1) {
+      const t = y0;
+      y0 = y1;
+      y1 = t;
+    }
+    const r0 = y0 * stride;
+    const r1 = y1 * stride;
+    if (table[r1 + x1] + table[r0 + x0] > table[r1 + x0] + table[r0 + x1]) {
       for (let k = i; k < i + 6; k++) live[n++] = grid[k];
     }
   }

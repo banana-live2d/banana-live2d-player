@@ -43,33 +43,37 @@ export function outwardSwingLimit(
   canvasWidth: number,
   maxAngle: number
 ): number {
-  if (points.length < 2) return maxAngle;
+  if (points.length < 2 || maxAngle <= 0) return maxAngle;
   const sign = side === 'L' ? 1 : -1;
-  // Outermost reach along the swing direction, at rest and at angle a.
-  const reach = (a: number) => {
-    const c = Math.cos(a),
-      s = Math.sin(a);
-    let m = -Infinity;
-    for (let i = 0; i < points.length; i += 2) {
-      const dx = points[i] - pivot[0],
-        dy = points[i + 1] - pivot[1];
-      // Outward rotation: right arm turns positive, left arm negative (screen y down).
-      const x = pivot[0] + dx * c + sign * dy * s;
-      m = Math.max(m, sign * x);
-    }
-    return m;
-  };
-  const edge = side === 'L' ? canvasWidth : 0;
-  const bound = Math.max(sign * edge, reach(0));
-  if (reach(maxAngle) <= bound) return maxAngle;
-  let lo = 0,
-    hi = maxAngle;
-  for (let k = 0; k < 40; k++) {
-    const mid = (lo + hi) / 2;
-    if (reach(mid) <= bound) lo = mid;
-    else hi = mid;
+  let restReach = -Infinity;
+  for (let i = 0; i < points.length; i += 2) {
+    restReach = Math.max(restReach, sign * points[i]);
   }
-  return lo;
+  const edge = side === 'L' ? canvasWidth : 0;
+  const bound = Math.max(sign * edge, restReach);
+  const signPivot = sign * pivot[0];
+  const target = bound - signPivot;
+  const TWO_PI = 2 * Math.PI;
+  let limit = maxAngle;
+  for (let i = 0; i < points.length; i += 2) {
+    const dx = points[i] - pivot[0];
+    const dy = points[i + 1] - pivot[1];
+    // Outward rotation: sign * x(a) = sign * pivot[0] + (sign * dx) * cos(a) + dy * sin(a)
+    // = signPivot + R * cos(a - theta). Solve the exact first crossing of bound on [0, limit].
+    const u = sign * dx;
+    const R = Math.hypot(u, dy);
+    if (R <= 0 || target >= R) continue;
+    if (u >= target && dy > 0) return 0;
+    const theta = Math.atan2(dy, u);
+    const delta = Math.acos(Math.max(-1, Math.min(1, target / R)));
+    let cross = theta - delta;
+    if (cross < 0) {
+      // If 0 falls in the open forbidden arc due to rounding while moving outward, stop at 0.
+      cross = theta + delta > 0 && dy > 0 ? 0 : cross + TWO_PI;
+    }
+    if (cross < limit) limit = cross;
+  }
+  return limit;
 }
 
 /** Outward angle a (>= 0) eased so it approaches limit and never passes it. */

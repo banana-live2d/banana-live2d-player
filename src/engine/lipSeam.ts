@@ -2,6 +2,7 @@ import type { LipSeamConfig } from '../characters/lipSeam.ts';
 import type { MouthDetail } from './fineMouth.ts';
 
 function ease(lo: number, hi: number, x: number): number {
+  if (!Number.isFinite(x) || !Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo) return 0;
   const t = Math.max(0, Math.min(1, (x - lo) / (hi - lo)));
   return t * t * (3 - 2 * t);
 }
@@ -33,19 +34,21 @@ export class LipSeam {
     slide: number,
     fine: MouthDetail
   ): void {
-    this.openAlpha = ease(0.025, 0.112, open);
-    this.closedAlpha = 1 - ease(0.055, 0.146, open);
+    const openClamped = Number.isFinite(open) ? Math.max(0, Math.min(1, open)) : 0;
+    this.openAlpha = ease(0.025, 0.112, openClamped);
+    this.closedAlpha = 1 - ease(0.055, 0.146, openClamped);
     const [rx, ry] = m.radii;
     const f = form - m.form;
     const spread = fine.weigh(-0.14, -0.1, 0.065, 0.04);
     const closed =
       m.lineRadius * Math.max(0.49, 1 + 0.232 * f - 0.28 * pucker - 0.12 * funnel + spread);
     const wide = rx * Math.max(0.42, 0.92 + 0.27 * f - 0.27 * funnel - 0.34 * pucker + spread);
-    const t = ease(0.015, 0.68, open);
+    const t = ease(0.015, 0.68, openClamped);
     this.width = closed + (wide - closed) * t * (2 - t);
     const parting = 2.25 * fine.upperUp + 2.4 * fine.lowerDown;
     const h = ry * (1.12 + 0.19 * funnel - 0.16 * pucker);
-    this.height = (0.61 + (h - 0.61) * open + parting * ease(0, 0.4, open)) * fine.pressed(0.45);
+    this.height =
+      (0.61 + (h - 0.61) * openClamped + parting * ease(0, 0.4, openClamped)) * fine.pressed(0.45);
     this.offsetX = slide * 6.7;
     this.offsetY = (this.height - 0.61) * 0.12 + fine.weigh(0, -1.84, -1.66, 1.8);
     // Compress the arc with the corners. A horizontal pucker combined with
@@ -54,7 +57,7 @@ export class LipSeam {
     this.curve = (-2.75 * f + 1.18 * pucker + 0.8 * fine.shrug) * fine.pressed(0.47) * bend;
     this.tilt = slide * -1.32;
     this.thickness = fine.pressed(0.42);
-    this.teeth = fine.teethAlpha * ease(0.09, 0.34, open);
+    this.teeth = fine.teethAlpha * ease(0.09, 0.34, openClamped);
   }
 
   place(

@@ -2154,184 +2154,200 @@ export class Live2DWebGLRenderer {
       throw err;
     }
 
-    gl.bindVertexArray(null);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    let newEntry: CachedRigEntry;
+    try {
+      gl.bindVertexArray(null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
 
-    if (renderConfig.mouthLine === true) measureMouthLines(newParts, newPartMap);
+      if (renderConfig.mouthLine === true) measureMouthLines(newParts, newPartMap);
 
-    // Nested deformer tree: every part bound to a deformer is moved by that deformer and
-    // all of its ancestors.
-    const head9AxisDeformers: LoadedHead9AxisDeformer[] = [];
-    if (manifest.head9Axis?.deformers) {
-      const indexById = new Map<string, number>();
-      const parentIndex: number[] = [];
-      for (const def of manifest.head9Axis.deformers) {
-        indexById.set(def.id, head9AxisDeformers.length);
-        parentIndex.push(def.parent !== undefined ? (indexById.get(def.parent) ?? -1) : -1);
-        const n = head9AxisDeformerPointCount(def);
-        const cubic = def.type !== 'rotation' && !def.lattice;
-        head9AxisDeformers.push({
-          state: createHead9AxisDeformerState(def, parentIndex[parentIndex.length - 1]),
-          rotation: def.type === 'rotation',
-          rot: new Float32Array([0, 1]),
-          sampleDx: cubic ? new Float32Array(16) : null,
-          sampleDy: cubic ? new Float32Array(16) : null,
-          id: def.id,
-          cols: def.lattice ? def.lattice[0] : 0,
-          rows: def.lattice ? def.lattice[1] : 0,
-          zeros: new Float32Array(n),
-          bounds: def.bounds,
-          invW: 1 / Math.max(1e-6, def.bounds.w),
-          invH: 1 / Math.max(1e-6, def.bounds.h),
-          gridSet: def,
-          keyforms: compileKeyforms(def.keyforms ?? legacyPosesToKeyforms(def), n),
-          blends: [],
-          blendDx: new Float32Array(n),
-          blendDy: new Float32Array(n),
-          blendRot: new Float32Array([0, 1]),
-          liveDx: new Float32Array(n),
-          liveDy: new Float32Array(n),
-          active: false,
+      // Nested deformer tree: every part bound to a deformer is moved by that deformer and
+      // all of its ancestors.
+      const head9AxisDeformers: LoadedHead9AxisDeformer[] = [];
+      if (manifest.head9Axis?.deformers) {
+        const indexById = new Map<string, number>();
+        const parentIndex: number[] = [];
+        for (const def of manifest.head9Axis.deformers) {
+          indexById.set(def.id, head9AxisDeformers.length);
+          parentIndex.push(def.parent !== undefined ? (indexById.get(def.parent) ?? -1) : -1);
+          const n = head9AxisDeformerPointCount(def);
+          const cubic = def.type !== 'rotation' && !def.lattice;
+          head9AxisDeformers.push({
+            state: createHead9AxisDeformerState(def, parentIndex[parentIndex.length - 1]),
+            rotation: def.type === 'rotation',
+            rot: new Float32Array([0, 1]),
+            sampleDx: cubic ? new Float32Array(16) : null,
+            sampleDy: cubic ? new Float32Array(16) : null,
+            id: def.id,
+            cols: def.lattice ? def.lattice[0] : 0,
+            rows: def.lattice ? def.lattice[1] : 0,
+            zeros: new Float32Array(n),
+            bounds: def.bounds,
+            invW: 1 / Math.max(1e-6, def.bounds.w),
+            invH: 1 / Math.max(1e-6, def.bounds.h),
+            gridSet: def,
+            keyforms: compileKeyforms(def.keyforms ?? legacyPosesToKeyforms(def), n),
+            blends: [],
+            blendDx: new Float32Array(n),
+            blendDy: new Float32Array(n),
+            blendRot: new Float32Array([0, 1]),
+            liveDx: new Float32Array(n),
+            liveDy: new Float32Array(n),
+            active: false,
+          });
+        }
+        for (const blend of manifest.blends ?? []) {
+          for (const t of blend.deformers) {
+            const target = head9AxisDeformers[t.deformer];
+            if (target) target.blends.push(compileKeyforms(t.keyforms, target.blendDx.length));
+          }
+        }
+        manifest.head9Axis.deformers.forEach((def, di) => {
+          for (const partId of def.parts) {
+            const part = newPartMap.get(partId);
+            if (!part) continue;
+            const chain: number[] = [];
+            for (let k = di; k >= 0 && chain.length < 32; k = parentIndex[k]) chain.push(k);
+            part.head9AxisDeformerChain = chain;
+          }
         });
       }
-      for (const blend of manifest.blends ?? []) {
-        for (const t of blend.deformers) {
-          const target = head9AxisDeformers[t.deformer];
-          if (target) target.blends.push(compileKeyforms(t.keyforms, target.blendDx.length));
-        }
-      }
-      manifest.head9Axis.deformers.forEach((def, di) => {
-        for (const partId of def.parts) {
-          const part = newPartMap.get(partId);
-          if (!part) continue;
-          const chain: number[] = [];
-          for (let k = di; k >= 0 && chain.length < 32; k = parentIndex[k]) chain.push(k);
-          part.head9AxisDeformerChain = chain;
-        }
-      });
-    }
 
-    const lashThroughParts = newParts.filter(
-      (p) =>
-        p.role === Role.EYE_LASHES_UPPER || p.role === Role.EYE_CREASE || p.role === Role.EYE_CLOSED
-    );
-    const browParts = newParts.filter((p) => p.role === Role.BROW);
-    const hatShape = renderConfig.headSolid?.headwear?.shape;
-    const layers: LayerSets = {
-      brim: hatShape?.contact ? newParts.filter((p) => p.meta.id === hatShape.part) : [],
-      crown: hatShape?.contact
-        ? newParts.filter(
-            (p) =>
-              p.role === Role.FACE_BASE ||
-              p.role === Role.HAIR_BANGS ||
-              (p.role === Role.HAIR_SIDE && p.meta.group === 'hair')
-          )
-        : [],
-      fringe: newParts.filter((p) => p.role === Role.HAIR_BANGS),
-      pout: newParts.filter((p) => p.role === Role.MOUTH_POUT),
-      cavity: newParts.filter(
-        (p) => p.role === Role.MOUTH_CAVITY && !p.cavityTongue && !p.meta.maskOnly
-      ),
-      tongue: newParts.filter((p) => p.role === Role.MOUTH_TONGUE || p.cavityTongue),
-      tongueOut: newParts.filter((p) => p.role === Role.MOUTH_TONGUE_OUT),
-      backHairCasters: newParts.filter(
-        (p) => p.role === Role.FACE_BASE || p.role === Role.HAIR_SIDE || p.role === Role.HAIR_BANGS
-      ),
-      backHairUnder: newParts.filter(
+      const lashThroughParts = newParts.filter(
         (p) =>
-          p.role === Role.BACK_HAIR_WARP &&
-          p.meta.globeLayer !== 'fill' &&
-          p.meta.globeLayer !== 'line'
-      ),
-      backHairLast: newParts.filter((p) => p.role === Role.BACK_HAIR_WARP).pop() ?? null,
-      backHairDome: newParts.find((p) => p.meta.globeLayer === 'behind') ?? null,
-      strands: [],
-    };
-    const strandMap = buildStrands(
-      new Map(newParts.flatMap((p) => (p.meta.strand ? [[p.meta.id, p.meta.strand] as const] : [])))
-    );
-    layers.strands.push(...strandMap.values());
-    for (const p of newParts) {
-      const strand = strandMap.get(p.meta.id);
-      if (!strand) continue;
-      p.strand = strand;
-      this.bindStrand(p, manifest, renderConfig);
-    }
-    const hasIndependentPupilsL = newParts.some((p) => p.role === Role.EYE_PUPIL && p.sideSign > 0);
-    const hasIndependentPupilsR = newParts.some((p) => p.role === Role.EYE_PUPIL && p.sideSign < 0);
-    const anchors = computeUnifiedAnchors(manifest, newParts, newPartMap);
-    for (const p of newParts) {
-      if (p.role === Role.ARM_LIMB && p.isBackLayer && !p.meta.drape) {
-        const isLeftArm = p.sideSign >= 0;
-        const armTopY = isLeftArm
-          ? anchors.hasArmL
-            ? anchors.armLTopY
-            : p.meta.bounds.y
-          : anchors.hasArmR
-            ? anchors.armRTopY
-            : p.meta.bounds.y;
-        const armH = isLeftArm
-          ? anchors.hasArmL
-            ? anchors.armLH
-            : Math.max(1, p.meta.bounds.h)
-          : anchors.hasArmR
-            ? anchors.armRH
-            : Math.max(1, p.meta.bounds.h);
-        p.drapeWeights = buildAutoBackSleeveDrapeWeights(
-          p.basePositions,
-          p.meta.bounds,
-          armTopY,
-          armH
-        );
+          p.role === Role.EYE_LASHES_UPPER ||
+          p.role === Role.EYE_CREASE ||
+          p.role === Role.EYE_CLOSED
+      );
+      const browParts = newParts.filter((p) => p.role === Role.BROW);
+      const hatShape = renderConfig.headSolid?.headwear?.shape;
+      const layers: LayerSets = {
+        brim: hatShape?.contact ? newParts.filter((p) => p.meta.id === hatShape.part) : [],
+        crown: hatShape?.contact
+          ? newParts.filter(
+              (p) =>
+                p.role === Role.FACE_BASE ||
+                p.role === Role.HAIR_BANGS ||
+                (p.role === Role.HAIR_SIDE && p.meta.group === 'hair')
+            )
+          : [],
+        fringe: newParts.filter((p) => p.role === Role.HAIR_BANGS),
+        pout: newParts.filter((p) => p.role === Role.MOUTH_POUT),
+        cavity: newParts.filter(
+          (p) => p.role === Role.MOUTH_CAVITY && !p.cavityTongue && !p.meta.maskOnly
+        ),
+        tongue: newParts.filter((p) => p.role === Role.MOUTH_TONGUE || p.cavityTongue),
+        tongueOut: newParts.filter((p) => p.role === Role.MOUTH_TONGUE_OUT),
+        backHairCasters: newParts.filter(
+          (p) =>
+            p.role === Role.FACE_BASE || p.role === Role.HAIR_SIDE || p.role === Role.HAIR_BANGS
+        ),
+        backHairUnder: newParts.filter(
+          (p) =>
+            p.role === Role.BACK_HAIR_WARP &&
+            p.meta.globeLayer !== 'fill' &&
+            p.meta.globeLayer !== 'line'
+        ),
+        backHairLast: newParts.filter((p) => p.role === Role.BACK_HAIR_WARP).pop() ?? null,
+        backHairDome: newParts.find((p) => p.meta.globeLayer === 'behind') ?? null,
+        strands: [],
+      };
+      const strandMap = buildStrands(
+        new Map(
+          newParts.flatMap((p) => (p.meta.strand ? [[p.meta.id, p.meta.strand] as const] : []))
+        )
+      );
+      layers.strands.push(...strandMap.values());
+      for (const p of newParts) {
+        const strand = strandMap.get(p.meta.id);
+        if (!strand) continue;
+        p.strand = strand;
+        this.bindStrand(p, manifest, renderConfig);
       }
-    }
-    const glues = (manifest.glue ?? [])
-      .map((g) => buildGlue(g, newPartMap))
-      .filter((g): g is LiveGlue => g !== null);
-    const armSwing = manifest.armSwing ?? DEFAULT_ARM_SWING;
-    const armOutLimit: [number, number] = [Infinity, Infinity];
-    if (armSwing.keepInFrame) {
-      // The swing reaches at most ~0.26 rad beyond `out` with breathing and cloth sway added.
-      const maxA = armSwing.out + 0.3;
-      if (anchors.hasArmL && armArtL.length)
-        armOutLimit[0] = outwardSwingLimit(
-          armArtL,
-          [anchors.armLRootX, anchors.armLRootY],
-          'L',
-          manifest.canvasWidth,
-          maxA
-        );
-      if (anchors.hasArmR && armArtR.length)
-        armOutLimit[1] = outwardSwingLimit(
-          armArtR,
-          [anchors.armRRootX, anchors.armRRootY],
-          'R',
-          manifest.canvasWidth,
-          maxA
-        );
-    }
+      const hasIndependentPupilsL = newParts.some(
+        (p) => p.role === Role.EYE_PUPIL && p.sideSign > 0
+      );
+      const hasIndependentPupilsR = newParts.some(
+        (p) => p.role === Role.EYE_PUPIL && p.sideSign < 0
+      );
+      const anchors = computeUnifiedAnchors(manifest, newParts, newPartMap);
+      for (const p of newParts) {
+        if (p.role === Role.ARM_LIMB && p.isBackLayer && !p.meta.drape) {
+          const isLeftArm = p.sideSign >= 0;
+          const armTopY = isLeftArm
+            ? anchors.hasArmL
+              ? anchors.armLTopY
+              : p.meta.bounds.y
+            : anchors.hasArmR
+              ? anchors.armRTopY
+              : p.meta.bounds.y;
+          const armH = isLeftArm
+            ? anchors.hasArmL
+              ? anchors.armLH
+              : Math.max(1, p.meta.bounds.h)
+            : anchors.hasArmR
+              ? anchors.armRH
+              : Math.max(1, p.meta.bounds.h);
+          p.drapeWeights = buildAutoBackSleeveDrapeWeights(
+            p.basePositions,
+            p.meta.bounds,
+            armTopY,
+            armH
+          );
+        }
+      }
+      const glues = (manifest.glue ?? [])
+        .map((g) => buildGlue(g, newPartMap))
+        .filter((g): g is LiveGlue => g !== null);
+      const armSwing = manifest.armSwing ?? DEFAULT_ARM_SWING;
+      const armOutLimit: [number, number] = [Infinity, Infinity];
+      if (armSwing.keepInFrame) {
+        // The swing reaches at most ~0.26 rad beyond `out` with breathing and cloth sway added.
+        const maxA = armSwing.out + 0.3;
+        if (anchors.hasArmL && armArtL.length)
+          armOutLimit[0] = outwardSwingLimit(
+            armArtL,
+            [anchors.armLRootX, anchors.armLRootY],
+            'L',
+            manifest.canvasWidth,
+            maxA
+          );
+        if (anchors.hasArmR && armArtR.length)
+          armOutLimit[1] = outwardSwingLimit(
+            armArtR,
+            [anchors.armRRootX, anchors.armRRootY],
+            'R',
+            manifest.canvasWidth,
+            maxA
+          );
+      }
 
-    const gripParts = orderedGripIndices.map((idx) => newParts[idx]);
-    const newEntry: CachedRigEntry = {
-      glues,
-      armSwing,
-      armOutLimit,
-      key: cacheKey,
-      manifest,
-      renderConfig,
-      parts: newParts,
-      partMap: newPartMap,
-      layers,
-      lashThroughParts,
-      browParts,
-      gripParts,
-      head9AxisDeformers,
-      hasIndependentPupilsL,
-      hasIndependentPupilsR,
-      anchors,
-    };
+      const gripParts = orderedGripIndices.map((idx) => newParts[idx]);
+      const newEntryBuilt: CachedRigEntry = {
+        glues,
+        armSwing,
+        armOutLimit,
+        key: cacheKey,
+        manifest,
+        renderConfig,
+        parts: newParts,
+        partMap: newPartMap,
+        layers,
+        lashThroughParts,
+        browParts,
+        gripParts,
+        head9AxisDeformers,
+        hasIndependentPupilsL,
+        hasIndependentPupilsR,
+        anchors,
+      };
+      newEntry = newEntryBuilt;
+    } catch (err) {
+      this.releaseParts(newParts);
+      throw err;
+    }
 
     this.rigCache.unshift(newEntry);
     while (this.rigCache.length > MAX_RIG_CACHE) {

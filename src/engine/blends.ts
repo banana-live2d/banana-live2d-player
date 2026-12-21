@@ -57,8 +57,9 @@ export interface RigBlendPartTarget {
 
 /** Weight of a brush at distance (dx, dy) from its centre: (1 - q)^2 with q = (dx/rx)^2 + (dy/ry)^2. */
 export function brushWeight(dx: number, dy: number, rx: number, ry: number): number {
+  if (rx <= 0 || ry <= 0) return 0;
   const q = (dx / rx) ** 2 + (dy / ry) ** 2;
-  return q >= 1 ? 0 : (1 - q) * (1 - q);
+  return q >= 1 || !Number.isFinite(q) ? 0 : (1 - q) * (1 - q);
 }
 
 /** Dense per-vertex offsets of one shape on rest positions [x0, y0, ...]; adds into out (length 2n). */

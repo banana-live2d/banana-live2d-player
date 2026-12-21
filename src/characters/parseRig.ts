@@ -181,6 +181,16 @@ function parsePartMesh(
   ) {
     throw new Error(`Invalid "${label}.triangles": expected index triples, each below ${n}`);
   }
+  for (let i = 0; i < triangles.length; i += 3) {
+    const a = triangles[i] as number;
+    const b = triangles[i + 1] as number;
+    const c = triangles[i + 2] as number;
+    if (a === b || b === c || a === c) {
+      throw new Error(
+        `Invalid "${label}.triangles": degenerate triangle [${a}, ${b}, ${c}] at index ${i}`
+      );
+    }
+  }
   const want = meshHash(vertices as number[], triangles as number[]);
   if (hash !== want) {
     throw new Error(
@@ -297,6 +307,12 @@ function parseFaceTurnPlace(raw: unknown): FaceTurnPlace | undefined {
         ...(lineAbove !== undefined && { lineAbove }),
       } as FeaturePlace;
   }
+  const positiveCurve = (k: number[] | undefined): k is number[] => {
+    if (!k || !k.every((x) => x > 0)) return false;
+    const a = (k[2] + k[0]) / 2 - k[1];
+    const b = (k[2] - k[0]) / 2;
+    return !(a > 0 && Math.abs(b) < 2 * a && 4 * a * k[1] <= b * b);
+  };
   const j = raw.jaw;
   if (isRecord(j)) {
     const turn = list(j.turn, 3),
@@ -304,7 +320,7 @@ function parseFaceTurnPlace(raw: unknown): FaceTurnPlace | undefined {
     const { corner, below, across, lift } = j;
     if (
       turn &&
-      above?.every((k) => k > 0) &&
+      positiveCurve(above) &&
       typeof corner === 'number' &&
       typeof below === 'number' &&
       typeof across === 'number' &&
@@ -316,7 +332,7 @@ function parseFaceTurnPlace(raw: unknown): FaceTurnPlace | undefined {
       const reach = isRecord(j.hair) ? list(j.hair.out, 3) : undefined;
       const low = isRecord(j.hair) ? j.hair.below : undefined;
       const hair =
-        reach?.every((k) => k > 0) && typeof low === 'number' && low > 0
+        positiveCurve(reach) && typeof low === 'number' && Number.isFinite(low) && low > 0
           ? { out: reach, below: low }
           : undefined;
       out.jaw = {
@@ -1445,10 +1461,7 @@ function parseVisemes(raw: unknown): VowelPreset[] | null {
 const BLEND_KEYS = new Set(['id', 'param', 'keys', 'deformers', 'parts', 'mirrorOf']);
 /** The other-side twin of an id (eye_L <-> eye_R), or the id itself when there is none. */
 function sideTwin(id: string, exists: (id: string) => boolean): string {
-  const twin = id
-    .replace(/_L(?=_|$)/, '\u0000')
-    .replace(/_R(?=_|$)/, '_L')
-    .replace('\u0000', '_R');
+  const twin = id.replace(/_([LR])(?=_|$)/g, (_, s) => (s === 'L' ? '_R' : '_L'));
   return twin !== id && exists(twin) ? twin : id;
 }
 
@@ -2043,7 +2056,7 @@ const VALID_GRIP_MODES = new Set<PartGripMode>(['blend', 'rigid', 'pendulum']);
 const VALID_Z_ANCHOR_KEYS = new Set(['above', 'below']);
 
 function partFingerprint(p: Live2DPartMeta): string {
-  return `${p.id}:${p.group}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}${p.clipInvert ? ':inv' : ''}${p.maskOnly ? ':maskonly' : ''}${p.ledGlow === undefined ? '' : ':led(' + Number(p.ledGlow) + ')'}${p.blend ? `:${p.blend}` : ''}${p.roleAs ? `:as(${p.roleAs})` : ''}${p.grip ? `:${p.grip.part}@${p.grip.at.join(',')}${p.grip.mode ? `:${p.grip.mode}` : ''}${p.grip.at2 ? `@2(${p.grip.part2 ?? p.grip.part}@${p.grip.at2.join(',')})` : ''}` : ''}${p.zAnchor ? `:za(${p.zAnchor.above ?? ''}|${p.zAnchor.below ?? ''})` : ''}${p.angleOpacity ? `:ao(${JSON.stringify(p.angleOpacity)})` : ''}${p.role ? `:r(${p.role})` : ''}${p.side ? `:s(${p.side})` : ''}${p.mesh ? `:m(${p.mesh.hash})` : ''}${p.drape ? `:d(${p.drape.cols}x${p.drape.rows}:${p.drape.amp ?? ''}:${p.drape.weights.reduce((h, w, k) => (h * 31 + Math.round(w * 255) + k) % 1000000007, 7)})` : ''}${p.followBody ? `:fb(${p.followBody})` : ''}${p.headAnchor ? `:ha(${p.headAnchor.kind}@${p.headAnchor.at.join(',')})` : ''}${p.strandGroup !== undefined ? `:sg(${p.strandGroup})` : ''}${p.globeLayer ? `:gl(${p.globeLayer})` : ''}${p.strand ? `:st(${JSON.stringify(p.strand)})` : ''}${p.hairMode ? `:hm(${p.hairMode})` : ''}${p.swing ? `:sw(${JSON.stringify(p.swing)})` : ''}`;
+  return `${p.id}:${p.group}:${p.zIndex}:${p.bounds.x},${p.bounds.y},${p.bounds.w},${p.bounds.h}:${p.pivot[0].toFixed(1)},${p.pivot[1].toFixed(1)}:${p.meshCols}x${p.meshRows}:${p.src}:${p.clipBy ?? ''}${p.clipInvert ? ':inv' : ''}${p.maskOnly ? ':maskonly' : ''}${p.ledGlow === undefined ? '' : ':led(' + Number(p.ledGlow) + ')'}${p.blend ? `:${p.blend}` : ''}${p.roleAs ? `:as(${p.roleAs})` : ''}${p.grip ? `:${p.grip.part}@${p.grip.at.join(',')}${p.grip.mode ? `:${p.grip.mode}` : ''}${p.grip.at2 ? `@2(${p.grip.part2 ?? p.grip.part}@${p.grip.at2.join(',')})` : ''}` : ''}${p.zAnchor ? `:za(${p.zAnchor.above ?? ''}|${p.zAnchor.below ?? ''})` : ''}${p.angleOpacity ? `:ao(${JSON.stringify(p.angleOpacity)})` : ''}${p.role ? `:r(${p.role})` : ''}${p.side ? `:s(${p.side})` : ''}${p.mesh ? `:m(${p.mesh.hash})` : ''}${p.drape ? `:d(${p.drape.cols}x${p.drape.rows}:${p.drape.amp ?? ''}:${p.drape.weights.reduce((h, w, k) => (h * 31 + Math.round(w * 255) + k) % 1000000007, 7)})` : ''}${p.followBody ? `:fb(${p.followBody})` : ''}${p.headAnchor ? `:ha(${p.headAnchor.kind}@${p.headAnchor.at.join(',')})` : ''}${p.strandGroup !== undefined ? `:sg(${p.strandGroup})` : ''}${p.globeLayer ? `:gl(${p.globeLayer})` : ''}${p.strand ? `:st(${JSON.stringify(p.strand)})` : ''}${p.hairMode ? `:hm(${p.hairMode})` : ''}${p.swing ? `:sw(${JSON.stringify(p.swing)})` : ''}${p.rideHead ? ':rh' : ''}${p.visible ? '' : ':hid'}${p.opacity === 1 ? '' : `:op(${p.opacity})`}`;
 }
 
 /** What the loaded rig offers, for the viewer to show the matching switches: read from its part names and sections. */
@@ -2261,28 +2274,32 @@ export function parseRigManifest(
     faceTurnHairModel = raw.faceTurn.hairModel;
   }
 
-  const faceTurn: RigFaceTurnConfig | undefined =
-    isRecord(raw.faceTurn) &&
-    typeof raw.faceTurn.chinHeight === 'number' &&
-    raw.faceTurn.chinHeight >= 0.5 &&
-    raw.faceTurn.chinHeight <= 1.5
-      ? {
-          chinHeight: raw.faceTurn.chinHeight,
-          neckJoin:
-            raw.faceTurn.neckJoin === undefined
-              ? undefined
-              : asPair(raw.faceTurn.neckJoin, 'faceTurn.neckJoin'),
-          shape: parseFaceTurnShape(raw.faceTurn.shape),
-          place: parseFaceTurnPlace(raw.faceTurn.place),
-          ...(typeof raw.faceTurn.fairOutline === 'number' &&
-            raw.faceTurn.fairOutline > 0 && {
-              fairOutline: Math.min(1, raw.faceTurn.fairOutline),
-            }),
-          ...(faceTurnHairModel !== undefined && {
-            hairModel: faceTurnHairModel,
-          }),
-        }
-      : undefined;
+  let faceTurn: RigFaceTurnConfig | undefined;
+  if (raw.faceTurn !== undefined && raw.faceTurn !== null) {
+    if (!isRecord(raw.faceTurn)) {
+      throw new Error('Invalid faceTurn in rig.json: expected an object');
+    }
+    const chinHeight = asNumber(raw.faceTurn.chinHeight, 'faceTurn.chinHeight');
+    if (chinHeight < 0.5 || chinHeight > 1.5) {
+      throw new Error('Invalid faceTurn.chinHeight in rig.json (expected 0.5..1.5)');
+    }
+    faceTurn = {
+      chinHeight,
+      neckJoin:
+        raw.faceTurn.neckJoin === undefined
+          ? undefined
+          : asPair(raw.faceTurn.neckJoin, 'faceTurn.neckJoin'),
+      shape: parseFaceTurnShape(raw.faceTurn.shape),
+      place: parseFaceTurnPlace(raw.faceTurn.place),
+      ...(typeof raw.faceTurn.fairOutline === 'number' &&
+        raw.faceTurn.fairOutline > 0 && {
+          fairOutline: Math.min(1, raw.faceTurn.fairOutline),
+        }),
+      ...(faceTurnHairModel !== undefined && {
+        hairModel: faceTurnHairModel,
+      }),
+    };
+  }
 
   let headRange: RigHeadRangeConfig | undefined;
   if (raw.headRange !== undefined) {
@@ -2423,8 +2440,19 @@ export function parseRigManifest(
         ? Number.NaN
         : asNumber(entry.zIndex, `parts[${idx}].zIndex`);
     const rawPivot = asPair(entry.pivot, `parts[${idx}].pivot`);
-    const meshCols = Math.max(1, Math.round(asNumber(entry.meshCols, `parts[${idx}].meshCols`)));
-    const meshRows = Math.max(1, Math.round(asNumber(entry.meshRows, `parts[${idx}].meshRows`)));
+    const meshCols = asNumber(entry.meshCols, `parts[${idx}].meshCols`);
+    const meshRows = asNumber(entry.meshRows, `parts[${idx}].meshRows`);
+    if (
+      !Number.isInteger(meshCols) ||
+      meshCols < 1 ||
+      !Number.isInteger(meshRows) ||
+      meshRows < 1 ||
+      (meshCols + 1) * (meshRows + 1) > 65535
+    ) {
+      throw new Error(
+        `Invalid mesh grid ${meshCols}x${meshRows} on part "${id}": expected positive integers with (meshCols + 1) * (meshRows + 1) <= 65535`
+      );
+    }
     const rawPartSrc = asString(entry.src, `parts[${idx}].src`);
     let src = rawPartSrc;
     if (options?.assetBaseUrl) {
@@ -2434,11 +2462,18 @@ export function parseRigManifest(
     if (!isRecord(entry.bounds)) {
       throw new Error(`Invalid bounds on part "${id}"`);
     }
+    const bw = asNumber(entry.bounds.w, `parts[${idx}].bounds.w`);
+    const bh = asNumber(entry.bounds.h, `parts[${idx}].bounds.h`);
+    if (bw <= 0 || bh <= 0) {
+      throw new Error(
+        `Invalid bounds size ${bw}x${bh} on part "${id}": width and height must be positive`
+      );
+    }
     const bounds = {
       x: asNumber(entry.bounds.x, `parts[${idx}].bounds.x`),
       y: asNumber(entry.bounds.y, `parts[${idx}].bounds.y`),
-      w: Math.max(1, asNumber(entry.bounds.w, `parts[${idx}].bounds.w`)),
-      h: Math.max(1, asNumber(entry.bounds.h, `parts[${idx}].bounds.h`)),
+      w: bw,
+      h: bh,
     };
 
     let pivotPx: [number, number];
@@ -2697,6 +2732,14 @@ export function parseRigManifest(
 
   // Grip targets may come after the source part or form multi-hop chains, so validate the DAG after all parts are read.
   const gripOrderedParts = resolveGripOrder(parts);
+  const seenPartIds = new Set<string>();
+  for (let idx = 0; idx < parts.length; idx++) {
+    const id = parts[idx].id;
+    if (seenPartIds.has(id)) {
+      throw new Error(`Duplicate part id "${id}" at parts[${idx}]`);
+    }
+    seenPartIds.add(id);
+  }
   if (gripOrderedParts.length > 0) {
     const partById = new Map<string, Live2DPartMeta>();
     for (const part of parts) {
@@ -2753,6 +2796,8 @@ export function parseRigManifest(
     parts
   );
 
+  const mirrorAxisX =
+    raw.mirrorAxisX === undefined ? canvasWidth / 2 : asNumber(raw.mirrorAxisX, 'mirrorAxisX');
   const topDeformers =
     raw.deformers === undefined
       ? null
@@ -2762,7 +2807,7 @@ export function parseRigManifest(
           new Map(parts.map((p) => [p.id, p])),
           Math.max(canvasWidth, canvasHeight) * 2,
           'keyforms',
-          raw.mirrorAxisX === undefined ? canvasWidth / 2 : asNumber(raw.mirrorAxisX, 'mirrorAxisX')
+          mirrorAxisX
         );
   const headTurn = readHeadTurn(raw.head9Axis, parts, canvasWidth, canvasHeight, topDeformers);
   const sectionIssues: RigIssue[] = [];
@@ -2786,16 +2831,12 @@ export function parseRigManifest(
       headTurn?.deformers ?? [],
       parts,
       Math.max(canvasWidth, canvasHeight) * 2,
-      raw.mirrorAxisX === undefined ? canvasWidth / 2 : Number(raw.mirrorAxisX)
+      mirrorAxisX
     );
   });
   let glue: RigGlue[] = [];
   collect(sectionIssues, 'glue', () => {
-    glue = parseGlue(
-      raw.glue,
-      parts,
-      raw.mirrorAxisX === undefined ? canvasWidth / 2 : Number(raw.mirrorAxisX)
-    );
+    glue = parseGlue(raw.glue, parts, mirrorAxisX);
   });
   let armSwing: ArmSwingConfig | null = null;
   collect(sectionIssues, 'armSwing', () => (armSwing = parseArmSwing(raw.armSwing)));

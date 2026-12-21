@@ -129,16 +129,23 @@ export function limitGridBlend(
  */
 function restoreArea(p: Float32Array, ref: Float32Array, a: number, b: number, c: number): boolean {
   const before = area(ref, a, b, c);
+  const areaBefore = area(p, a, b, c);
   // Near edge-on, 10% of an already tiny area can be lost on Float32 writeback.
   // Never require more area than the reference pose itself provides.
-  const deficit = Math.min(before, Math.max(0.001, before * 0.1)) - area(p, a, b, c);
+  const deficit = Math.min(before, Math.max(0.001, before * 0.1)) - areaBefore;
   if (deficit <= 0) return false;
-  const ax = p[b + 1] - p[c + 1];
-  const ay = p[c] - p[b];
-  const bx = p[c + 1] - p[a + 1];
-  const by = p[a] - p[c];
-  const cx = p[a + 1] - p[b + 1];
-  const cy = p[b] - p[a];
+  const ax0 = p[a],
+    ay0 = p[a + 1],
+    bx0 = p[b],
+    by0 = p[b + 1],
+    cx0 = p[c],
+    cy0 = p[c + 1];
+  const ax = by0 - cy0;
+  const ay = cx0 - bx0;
+  const bx = cy0 - ay0;
+  const by = ax0 - cx0;
+  const cx = ay0 - by0;
+  const cy = bx0 - ax0;
   const norm = ax * ax + ay * ay + bx * bx + by * by + cx * cx + cy * cy;
   if (norm === 0) return false;
   // Bound the correction by the edge lengths on nearly collapsed cells.
@@ -149,6 +156,59 @@ function restoreArea(p: Float32Array, ref: Float32Array, a: number, b: number, c
   p[b + 1] += t * by;
   p[c] += t * cx;
   p[c + 1] += t * cy;
+  // On a symmetric inverted triangle (e.g. inverted equilateral), the area gradient points
+  // strictly toward the centroid so gradient steps collapse instead of flipping winding back.
+  // By Weitzenböck's inequality, norm^2 >= 12 * A^2 with equality iff the triangle is equilateral,
+  // where the maximum area reachable along any gradient step is (norm^2 - 12 * A^2) / (-12 * A) = 0.
+  // Only trigger vertex reflection in that stagnant regime so adjacent non-equilateral cells still
+  // relax cooperatively.
+  if (areaBefore < 0 && area(p, a, b, c) <= 0 && norm * norm <= 12.01 * areaBefore * areaBefore) {
+    const mx = (ax0 + bx0 + cx0) / 3;
+    const my = (ay0 + by0 + cy0) / 3;
+    const da = (ax0 - mx) ** 2 + (ay0 - my) ** 2;
+    const db = (bx0 - mx) ** 2 + (by0 - my) ** 2;
+    const dc = (cx0 - mx) ** 2 + (cy0 - my) ** 2;
+    let vi = a,
+      vx = ax0,
+      vy = ay0,
+      ux = bx0,
+      uy = by0,
+      wx = cx0,
+      wy = cy0;
+    if (db >= da && db >= dc) {
+      vi = b;
+      vx = bx0;
+      vy = by0;
+      ux = cx0;
+      uy = cy0;
+      wx = ax0;
+      wy = ay0;
+    } else if (dc >= da && dc >= db) {
+      vi = c;
+      vx = cx0;
+      vy = cy0;
+      ux = ax0;
+      uy = ay0;
+      wx = bx0;
+      wy = by0;
+    }
+    const ex = wx - ux;
+    const ey = wy - uy;
+    const len2 = ex * ex + ey * ey;
+    if (len2 > 0) {
+      const proj = ((vx - ux) * ex + (vy - uy) * ey) / len2;
+      const fx = ux + proj * ex;
+      const fy = uy + proj * ey;
+      p[a] = ax0;
+      p[a + 1] = ay0;
+      p[b] = bx0;
+      p[b + 1] = by0;
+      p[c] = cx0;
+      p[c + 1] = cy0;
+      p[vi] = 2 * fx - vx;
+      p[vi + 1] = 2 * fy - vy;
+    }
+  }
   return true;
 }
 

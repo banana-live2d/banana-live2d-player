@@ -732,8 +732,8 @@ export class SkullSurface {
     const past = Math.max(0, Math.abs(this.yaw) / REF - 1);
     const tuck = past > 0 ? Math.sign(this.yaw) * (1 + past * (1 - 2 * past)) : side;
     this.jaw.in = (at(place.jaw?.turn) * tuck) / this.size;
-    this.jaw.above = place.jaw ? at(place.jaw.above) : 1;
-    this.jaw.out = place.jaw?.hair ? at(place.jaw.hair.out) : 1;
+    this.jaw.above = place.jaw ? Math.max(1e-3, at(place.jaw.above)) : 1;
+    this.jaw.out = place.jaw?.hair ? Math.max(1e-3, at(place.jaw.hair.out)) : 1;
   }
 
   private smooth(t: number): number {

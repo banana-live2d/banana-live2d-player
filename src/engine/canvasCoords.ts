@@ -16,7 +16,20 @@ export function resolveCanvasPixelCoords(
   canvasWidth: number,
   canvasHeight: number
 ): { glX: number; glY: number } | null {
-  if (rect.width <= 0 || rect.height <= 0 || canvasWidth <= 0 || canvasHeight <= 0) {
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(canvasWidth) ||
+    !Number.isFinite(canvasHeight) ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    canvasWidth <= 0 ||
+    canvasHeight <= 0
+  ) {
     return null;
   }
   const relX = clientX - rect.left;

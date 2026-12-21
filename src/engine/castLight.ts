@@ -5,6 +5,7 @@
 export function lightReach(lz: number, incidence: number, limit?: number): number {
   const gain = lz / Math.max(0.2, incidence);
   if (limit === undefined || gain <= 1) return gain;
+  if (limit <= 1) return 1;
   const x = gain - 1;
   return 1 + x / Math.hypot(1, x / (limit - 1));
 }
