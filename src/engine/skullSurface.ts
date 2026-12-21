@@ -621,6 +621,10 @@ export class SkullSurface {
     this.active = span > 0;
     if (!this.active) {
       this.analytic = false;
+      if (this.solid === this.analyticSolid) {
+        this.solid = null;
+        this.rear.prepare(0, 0, 0, 0);
+      }
       return;
     }
     const [a, b] = m.eyeLCenter,

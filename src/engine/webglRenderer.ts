@@ -4510,7 +4510,8 @@ export class Live2DWebGLRenderer {
     this.skirtWarpDx.fill(0);
     this.skirtWarpDy.fill(0);
     const skirtS1 = p.ParamSkirtSway;
-    const skirtS2 = this.hasSkirtSway2 ? p.ParamSkirtSway2 : skirtS1;
+    const skirtS2 =
+      this.hasSkirtSway2 && Number.isFinite(p.ParamSkirtSway2) ? p.ParamSkirtSway2 : skirtS1;
     this.fSkirtSway2 = skirtS2;
     const sLag = skirtS2 - skirtS1;
     const m2 = Math.sqrt(skirtS2 * skirtS2 + 0.0225) - 0.15;

@@ -319,6 +319,12 @@ describe('Part A: Unified analytic SkullSurface (faceTurn.hairModel)', () => {
     expect(skull.solid).toBe(solid1);
     expect(skull.rear).toBe(rear1);
     expect(skull.rear.active).toBe(true);
+
+    // Deactivating via span = 0 clears synthesized analytic state cleanly for standalone callers
+    skull.prepare(manifest, 0, 0, 0);
+    expect(skull.analytic).toBe(false);
+    expect(skull.solid).toBeNull();
+    expect(skull.rear.active).toBe(false);
   });
 
   it('routes anchored head roles uniformly and projects BUTTERFLY behind the skull in analytic mode', () => {
@@ -495,6 +501,26 @@ describe('Part B: 2-stage skirt S-wave (ParamSkirtSway2) & sway-only C1 sv > 1 c
       { ...createDefaultParams(), ParamSkirtSway: 0.7, ParamSkirtSway2: -0.3 },
       renderOpts(0)
     );
+
+    // Pre-0.13.0 caller omitting ParamSkirtSway2 must fall back cleanly to s2 = s1 (zero NaN!)
+    const legacyParams = { ...createDefaultParams(), ParamSkirtSway: 0.7 } as Record<
+      string,
+      number
+    >;
+    delete legacyParams.ParamSkirtSway2;
+    const rLegacyParams = makeRenderer();
+    await rLegacyParams.loadRig(defaultManifest, BASE_RENDER_CFG);
+    rLegacyParams.render(legacyParams as unknown as ParamValues, renderOpts(0));
+    const legacyPleated = rLegacyParams.getPartDeformedPositions('skirt_pleated')!;
+    const legacyOver = rLegacyParams.getPartDeformedPositions('overskirt_front')!;
+    for (let i = 0; i < legacyPleated.length; i++) {
+      expect(Number.isFinite(legacyPleated[i])).toBe(true);
+    }
+    for (let i = 0; i < legacyOver.length; i++) {
+      expect(Number.isFinite(legacyOver[i])).toBe(true);
+    }
+    expect(legacyPleated).toEqual(rDefaultMatched.getPartDeformedPositions('skirt_pleated'));
+    expect(legacyOver).toEqual(rDefaultMatched.getPartDeformedPositions('overskirt_front'));
 
     expect(rCustom.getPartDeformedPositions('skirt_pleated')).toEqual(
       rDefaultMatched.getPartDeformedPositions('skirt_pleated')
