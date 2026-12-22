@@ -107,22 +107,26 @@ test('30 Hz stepped bodyAngleX keeps 60 Hz and 144 Hz ParamBustY RMS within 2%',
 });
 
 test('bustSoftness=2.0 scales smoothly without collapsing under sinusoidal body motion', () => {
-  const measurePeak = (bustSoftness) => {
+  const measurePeak = (amp, bustSoftness) => {
     const engine = new Live2DPhysicsEngine();
     const softCfg = { ...config, bustSoftness };
     const params = createDefaultParams();
     let peakX = 0;
     for (let i = 1; i <= 480; i++) {
       const t = i / 60;
-      params.ParamBodyAngleX = 10 * Math.sin(2 * Math.PI * t);
+      params.ParamBodyAngleX = amp * Math.sin(4 * Math.PI * t);
       const out = engine.update(1 / 60, params, softCfg, false);
       if (t > 2) peakX = Math.max(peakX, Math.abs(out.ParamBustX));
     }
     return peakX;
   };
-  const peak1 = measurePeak(1);
-  const peak2 = measurePeak(2);
-  // At softness=2.0, spring stiffness is 4x lower; with unclipped driving force the chest
-  // responds smoothly with larger excursion rather than saturating its force cap.
-  assert.ok(peak2 > peak1 * 1.15, `expected soft=2.0 peak (${peak2}) > 1.15 * soft=1.0 (${peak1})`);
+  // At 2 Hz, scaling fxMax by 1/soft^2 collapsed soft=2.0 to ~0.37–0.38; uncoupled caps stay responsive.
+  const peakAmp5 = measurePeak(5, 2);
+  const peakAmp10 = measurePeak(10, 2);
+  assert.ok(peakAmp5 > 0.55, `expected soft=2.0 amp=5 peak (${peakAmp5}) > 0.55`);
+  assert.ok(peakAmp10 > 0.85, `expected soft=2.0 amp=10 peak (${peakAmp10}) > 0.85`);
+  assert.ok(
+    peakAmp10 > peakAmp5 * 1.4,
+    `expected soft=2.0 to keep scaling with amp (${peakAmp5} -> ${peakAmp10})`
+  );
 });

@@ -305,6 +305,10 @@ function clearPartRefs(
   rt.pEyeLLashesUpper = null;
   rt.pEyeRLashesUpper = null;
   rt.hasDedicatedBlush = false;
+  rt.glueEntries.length = 0;
+  rt.gluePool.length = 0;
+  rt.backShadow = undefined;
+  rt.neckShadow = undefined;
   skull.faceBasePart = null;
   lidL.scleraPart = null;
   lidR.scleraPart = null;
