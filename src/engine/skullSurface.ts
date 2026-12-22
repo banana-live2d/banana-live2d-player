@@ -654,6 +654,20 @@ export class SkullSurface {
     this.cosX = 1 - (1 - TURN_SQUEEZE) * turn;
     this.sinY = Math.sin(lift);
     this.cosY = Math.cos(lift);
+    const S = this.shape;
+    this.frameTilt =
+      -this.sinX *
+      (S.tiltLevel + S.tiltDown * Math.max(0, -this.sinY) - S.tiltUp * Math.max(0, this.sinY));
+    this.frameCosTilt = Math.cos(this.frameTilt);
+    this.frameSinTilt = Math.sin(this.frameTilt);
+    this.frameUp = Math.max(0, clampedPitch);
+    this.frameDown = Math.max(0, -clampedPitch);
+    this.frameTurned = Math.min(1, turn);
+    this.frameSignYaw = Math.sign(clampedYaw);
+    const pt = (clampedPitch + 1) / 2;
+    this.frameEyeSway = sampleTable(EYE_SWAY, pt);
+    this.frameNoseSway = sampleTable(NOSE_SWAY, pt);
+    this.frameMouthSway = sampleTable(MOUTH_SWAY, pt);
     this.analytic = m.faceTurn?.hairModel === 'analytic';
     if (this.analytic) {
       this.prepareAnalytic();
@@ -699,6 +713,30 @@ export class SkullSurface {
   /** Shift of the near jaw corner this frame and its reach up the outline, in span units. */
   private readonly jaw = { in: 0, above: 1, out: 1 };
   private placing: FaceTurnPlace | undefined;
+  /** Frame-hoisted non-`faceTurn` dome projection constants (written by the renderer). */
+  simpleSpan = 72;
+  simpleCosYaw = 1;
+  simpleSinYaw = 0;
+  simplePitch = 0;
+  simpleDepth = 0;
+  /** Cached face_base part for zero-lookup vertex loops (written by the renderer). */
+  faceBasePart: {
+    alpha?: AlphaMap | null;
+    grid?: unknown;
+    meta: { bounds: { x: number; y: number; w: number; h: number } };
+  } | null = null;
+
+  private frameTilt = 0;
+  private frameCosTilt = 1;
+  private frameSinTilt = 0;
+  private frameUp = 0;
+  private frameDown = 0;
+  private frameTurned = 0;
+  private frameSignYaw = 0;
+  private frameEyeSway = 1;
+  private frameNoseSway = 1;
+  private frameMouthSway = 1;
+
   /** Canvas y at rest of the closed-mouth vertex being placed, before the mouth's own motion. */
   restY = 0;
 
@@ -708,32 +746,40 @@ export class SkullSurface {
     const REF = 20 / 30;
     const pitch = this.pitch / REF;
     const p = Math.max(-1, Math.min(1, pitch));
-    // A smooth curve through the three drawn pitches, held past them.
-    const at = (k: PitchTriple | undefined) =>
-      k ? k[1] + ((k[2] - k[0]) / 2) * p + ((k[2] + k[0]) / 2 - k[1]) * p * p : 0;
     // A point standing off the turning surface travels with the sine of the turn.
     const side = Math.sin(TURN_RAD * this.yaw) / Math.sin(TURN_RAD * REF);
     const nod = Math.max(1, Math.abs(pitch));
-    for (const key of ['eyes', 'nose', 'mouth'] as const) {
-      const f = place[key],
-        out = this.placed[key];
+    const evalTriple = (k: PitchTriple | undefined) =>
+      k ? k[1] + ((k[2] - k[0]) / 2) * p + ((k[2] + k[0]) / 2 - k[1]) * p * p : 0;
+    const placeFeature = (
+      f: FaceTurnPlace['eyes'],
+      out: { du: number; dv: number; far: number }
+    ) => {
       let travel = side,
         keep = 1;
       if (f?.turnEnd !== undefined && Math.abs(this.yaw) > REF) {
         keep += (f.turnEnd - 1) * this.smooth((Math.abs(this.yaw) - REF) / (1 - REF));
         travel = Math.sign(this.yaw) * keep;
       }
-      out.du = (at(f?.turn) * travel) / this.size;
-      out.dv = f?.drop ? (at([f.drop[0], 0, f.drop[1]]) * nod * keep) / this.size : 0;
-      out.far = (at(f?.far) * Math.abs(side)) / this.size;
-    }
+      out.du = (evalTriple(f?.turn) * travel) / this.size;
+      out.dv = f?.drop
+        ? ((0 + ((f.drop[1] - f.drop[0]) / 2) * p + ((f.drop[1] + f.drop[0]) / 2) * p * p) *
+            nod *
+            keep) /
+          this.size
+        : 0;
+      out.far = (evalTriple(f?.far) * Math.abs(side)) / this.size;
+    };
+    placeFeature(place.eyes, this.placed.eyes);
+    placeFeature(place.nose, this.placed.nose);
+    placeFeature(place.mouth, this.placed.mouth);
     // Past 20 degrees the corner eases off and is back at its 20 degree amount at 30: growing on
     // with the turn would fold the outline.
     const past = Math.max(0, Math.abs(this.yaw) / REF - 1);
     const tuck = past > 0 ? Math.sign(this.yaw) * (1 + past * (1 - 2 * past)) : side;
-    this.jaw.in = (at(place.jaw?.turn) * tuck) / this.size;
-    this.jaw.above = place.jaw ? Math.max(1e-3, at(place.jaw.above)) : 1;
-    this.jaw.out = place.jaw?.hair ? Math.max(1e-3, at(place.jaw.hair.out)) : 1;
+    this.jaw.in = (evalTriple(place.jaw?.turn) * tuck) / this.size;
+    this.jaw.above = place.jaw ? Math.max(1e-3, evalTriple(place.jaw.above)) : 1;
+    this.jaw.out = place.jaw?.hair ? Math.max(1e-3, evalTriple(place.jaw.hair.out)) : 1;
   }
 
   private smooth(t: number): number {
@@ -991,13 +1037,30 @@ export class SkullSurface {
 
   /** offset() for the same pitch with the head facing forward. */
   private offsetLevel(u: number, v: number, role: RigRole): void {
-    const { sinX, cosX, yaw, turnCos, turnSin, carryYaw } = this;
+    const {
+      sinX,
+      cosX,
+      yaw,
+      turnCos,
+      turnSin,
+      carryYaw,
+      frameTilt,
+      frameCosTilt,
+      frameSinTilt,
+      frameTurned,
+      frameSignYaw,
+    } = this;
     this.sinX = 0;
     this.cosX = 1;
     this.yaw = 0;
     this.turnCos = 1;
     this.turnSin = 0;
     this.carryYaw = 0;
+    this.frameTilt = 0;
+    this.frameCosTilt = 1;
+    this.frameSinTilt = 0;
+    this.frameTurned = 0;
+    this.frameSignYaw = 0;
     this.offset(u, v, role, false);
     this.sinX = sinX;
     this.cosX = cosX;
@@ -1005,6 +1068,11 @@ export class SkullSurface {
     this.turnCos = turnCos;
     this.turnSin = turnSin;
     this.carryYaw = carryYaw;
+    this.frameTilt = frameTilt;
+    this.frameCosTilt = frameCosTilt;
+    this.frameSinTilt = frameSinTilt;
+    this.frameTurned = frameTurned;
+    this.frameSignYaw = frameSignYaw;
   }
 
   /** Unified fold-free analytic `(u, v, z)` projection for all head-attached hair/headwear roles. */
@@ -1054,13 +1122,10 @@ export class SkullSurface {
       const w =
         below > 0 ? 1 / (1 + (below / ANALYTIC_FRONT_DECAY) * (below / ANALYTIC_FRONT_DECAY)) : 1;
       const S = this.shape;
-      const tilt =
-        -this.sinX *
-        (S.tiltLevel + S.tiltDown * Math.max(0, -this.sinY) - S.tiltUp * Math.max(0, this.sinY));
       const ru = u;
       const rv = v + 0.35;
-      const cr = Math.cos(tilt);
-      const sr = Math.sin(tilt);
+      const cr = this.frameCosTilt;
+      const sr = this.frameSinTilt;
       const rollDu = (ru * (cr - 1) - rv * sr) * w;
       const rollDv = (ru * sr + rv * (cr - 1)) * w;
       this.du = this.hair.du * w + rollDu - this.neckU;
@@ -1230,10 +1295,7 @@ export class SkullSurface {
       const z = -0.22;
       const h = Math.max(-1.5, Math.min(1.5, v + 0.34));
       const dz = z * this.cosY;
-      const S = this.shape;
-      const tilt =
-        -this.sinX *
-        (S.tiltLevel + S.tiltDown * Math.max(0, -this.sinY) - S.tiltUp * Math.max(0, this.sinY));
+      const tilt = this.frameTilt;
       this.du = dz * this.sinX - this.neckU;
       this.dv =
         h * (this.cosY - 1) * 0.65 -
@@ -1275,29 +1337,24 @@ export class SkullSurface {
     let du = u * (this.cosX - 1) * flatten + dz * this.sinX + this.pivotU;
     // Lean of the face's horizontal lines; positive lowers the side toward +u.
     const S = this.shape;
-    const tilt =
-      -this.sinX *
-      (S.tiltLevel + S.tiltDown * Math.max(0, -this.sinY) - S.tiltUp * Math.max(0, this.sinY));
+    const tilt = this.frameTilt;
     let dv = h * (this.cosY - 1) * 0.65 - z * this.sinY + tilt * u * 0.74;
     // Correct the silhouette separately from the rotation of the visible features.
-    const up = Math.max(0, this.pitch),
-      down = Math.max(0, -this.pitch);
+    const up = this.frameUp,
+      down = this.frameDown;
     const depth = this.chin;
     const lower = this.smooth((v / depth - 0.25) / 0.73);
     const turn = this.yaw;
     const cross = tilt * u;
     // Looking up while turned, the jaw is seen from below as a shallow flat curve:
     // the chin lifts instead of sliding down toward the turn.
-    const a = Math.min(1, Math.abs(turn));
+    const a = this.frameTurned;
     const chinLift = depth * up * a * (1.6 - 0.6 * a) * lower;
     if (feature || role === Role.BLUSH) {
       const nose = role === Role.NOSE;
       const lips = isMouthRole(role);
       if (feature) {
-        const sway = sampleTable(
-          nose ? NOSE_SWAY : lips ? MOUTH_SWAY : EYE_SWAY,
-          (this.pitch + 1) / 2
-        );
+        const sway = nose ? this.frameNoseSway : lips ? this.frameMouthSway : this.frameEyeSway;
         du += dz * this.sinX * (sway - 1);
       }
       const center = lips ? this.mouth : nose ? this.mouth * 0.5 : 0;
@@ -1305,8 +1362,8 @@ export class SkullSurface {
       // over the eyeball; the rest of the face foreshortens both ways. Turned, the far eye
       // narrows looking up and keeps more of its opening looking down than the near one.
       const eye = isEyeRole(role);
-      const farEye = this.smooth((u * Math.sign(this.yaw) + 0.2) / 0.4);
-      const turned = Math.min(1, Math.abs(this.yaw));
+      const farEye = this.smooth((u * this.frameSignYaw + 0.2) / 0.4);
+      const turned = this.frameTurned;
       const eyeOpen =
         EYE_OPEN_UP * up +
         EYE_OPEN_DOWN * down +
@@ -1426,8 +1483,8 @@ export class SkullSurface {
           const fh = Math.max(0, s.v - v);
           const zFront = s.d * frontDepth((u - s.u) / s.a, fh / s.b, s.hairRoundness);
           this.solidOffset(s, u, v, zFront);
-          const cr = Math.cos(tilt);
-          const sr = Math.sin(tilt);
+          const cr = this.frameCosTilt;
+          const sr = this.frameSinTilt;
           const rv = v + 0.35;
           const fDu = this.hair.du + (u * (cr - 1) - rv * sr) - this.neckU;
           const fDv = this.hair.dv + (u * sr + rv * (cr - 1)) - this.neckV;

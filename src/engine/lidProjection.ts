@@ -18,6 +18,15 @@ export class LidProjection {
   visibility = 1;
   lowerLift = 1;
   fold = 0;
+  /** Cached sclera part metadata & smoothed lid edges for zero-lookup vertex loops. */
+  scleraPart: { alpha?: unknown; meta: { bounds: EyeBounds } } | null = null;
+  edgesCache: {
+    part: unknown;
+    top: Float32Array;
+    bot: Float32Array;
+    i0: number;
+    i1: number;
+  } | null = null;
   private bow = 1;
   private thick = 0;
   private slope = 0;

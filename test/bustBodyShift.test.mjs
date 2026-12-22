@@ -73,3 +73,56 @@ test('a jump of any size counts as the capped speed, so one bad frame cannot thr
   assert.equal(jump(1), jump(50));
   assert.ok(jump(1) > 0);
 });
+
+test('30 Hz stepped bodyAngleX keeps 60 Hz and 144 Hz ParamBustY RMS within 2%', () => {
+  const rmsBustY = (fps) => {
+    const engine = new Live2DPhysicsEngine();
+    const dt = 1 / fps;
+    let sumSq = 0;
+    let count = 0;
+    let heldX = 0;
+    let nextHold = 0;
+    const params = createDefaultParams();
+    const totalFrames = Math.round(8 * fps);
+    for (let i = 1; i <= totalFrames; i++) {
+      const t = i * dt;
+      if (t >= nextHold - 1e-9) {
+        heldX = 10 * Math.sin(2 * Math.PI * t);
+        nextHold += 1 / 30;
+      }
+      params.ParamBodyAngleX = heldX;
+      const out = engine.update(dt, params, config, false);
+      if (t > 2) {
+        sumSq += out.ParamBustY * out.ParamBustY;
+        count++;
+      }
+    }
+    return Math.sqrt(sumSq / count);
+  };
+  const r60 = rmsBustY(60);
+  const r144 = rmsBustY(144);
+  const shiftPct = (Math.abs(r144 - r60) / Math.max(1e-9, r60)) * 100;
+  assert.ok(r60 > 0.05 && r144 > 0.05, `unexpected rms: ${r60}, ${r144}`);
+  assert.ok(shiftPct < 2, `60 vs 144 Hz ParamBustY RMS shift ${shiftPct.toFixed(3)}% >= 2%`);
+});
+
+test('bustSoftness=2.0 scales smoothly without collapsing under sinusoidal body motion', () => {
+  const measurePeak = (bustSoftness) => {
+    const engine = new Live2DPhysicsEngine();
+    const softCfg = { ...config, bustSoftness };
+    const params = createDefaultParams();
+    let peakX = 0;
+    for (let i = 1; i <= 480; i++) {
+      const t = i / 60;
+      params.ParamBodyAngleX = 10 * Math.sin(2 * Math.PI * t);
+      const out = engine.update(1 / 60, params, softCfg, false);
+      if (t > 2) peakX = Math.max(peakX, Math.abs(out.ParamBustX));
+    }
+    return peakX;
+  };
+  const peak1 = measurePeak(1);
+  const peak2 = measurePeak(2);
+  // At softness=2.0, spring stiffness is 4x lower; with unclipped driving force the chest
+  // responds smoothly with larger excursion rather than saturating its force cap.
+  assert.ok(peak2 > peak1 * 1.15, `expected soft=2.0 peak (${peak2}) > 1.15 * soft=1.0 (${peak1})`);
+});

@@ -461,7 +461,6 @@ export class IPhoneVtsTracker {
     this.has3DEyeSignal = false;
     this.lastOpenVtsL = null;
     this.lastOpenVtsR = null;
-    this.lastRawPose = { ...ZERO_CALIBRATION };
   }
 
   /**

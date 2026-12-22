@@ -1,11 +1,5 @@
 import type { PartRect } from '../types/live2d';
 
-// The hair and head ornaments share one depth at the crown. Only the head
-// projection is blended, so authored sway and strand lag still run independently.
-export const CROWN_DEPTH_X = 0.38;
-export const CROWN_DEPTH_Y = 0.68;
-export const CROWN_PERSPECTIVE = 0.048;
-
 export interface HairRootBand {
   fixedUntil: number;
   freeFrom: number;

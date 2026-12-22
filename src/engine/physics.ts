@@ -55,13 +55,71 @@ function outputIdsOf(specs: readonly PhysicsChainSpec[]): string[] {
   ];
 }
 
-function outputClampOf(specs: readonly PhysicsChainSpec[], id: string): number | undefined {
+const BASE_INPUT_PARAMS = [
+  'ParamAngleX',
+  'ParamAngleY',
+  'ParamBodyAngleX',
+  'ParamBodyAngleZ',
+  'ParamBodyAngleY',
+  'ParamBreath',
+  ...BODY_SHIFT_PARAMS,
+] as const;
+
+interface PhysicsEngineCache {
+  inputKeys: string[];
+  lastInput: Float64Array;
+  lastIsNum: Uint8Array;
+  hasLastInput: boolean;
+  outputClamps: Map<string, number | undefined>;
+  signalsScratch: Record<PhysicsSignal, number>;
+}
+
+const physicsCaches = new WeakMap<Live2DPhysicsEngine, PhysicsEngineCache>();
+
+function populatePhysicsCache(cache: PhysicsEngineCache, specs: readonly PhysicsChainSpec[]): void {
+  const keySet = new Set<string>(BASE_INPUT_PARAMS);
+  const clamps = new Map<string, number | undefined>();
   for (const spec of specs) {
+    for (const t of spec.angle) if (t.param) keySet.add(t.param);
+    for (const t of spec.move) if (t.param) keySet.add(t.param);
     for (const o of spec.outputs) {
-      if (o.param === id) return o.clamp;
+      if (!clamps.has(o.param)) clamps.set(o.param, o.clamp);
     }
   }
-  return undefined;
+  const inputKeys = [...keySet];
+  cache.inputKeys = inputKeys;
+  cache.lastInput = new Float64Array(inputKeys.length);
+  cache.lastIsNum = new Uint8Array(inputKeys.length);
+  cache.hasLastInput = false;
+  cache.outputClamps = clamps;
+}
+
+function getPhysicsCache(
+  engine: Live2DPhysicsEngine,
+  specs: readonly PhysicsChainSpec[]
+): PhysicsEngineCache {
+  let cache = physicsCaches.get(engine);
+  if (!cache) {
+    cache = {
+      inputKeys: [],
+      lastInput: new Float64Array(0),
+      lastIsNum: new Uint8Array(0),
+      hasLastInput: false,
+      outputClamps: new Map(),
+      signalsScratch: {
+        breeze1: 0,
+        breeze2: 0,
+        aquatic: 0,
+        gravityX: 0,
+        gravityY: 0,
+        shakeX: 0,
+        shakeY: 0,
+      },
+    };
+    populatePhysicsCache(cache, specs);
+    physicsCaches.set(engine, cache);
+  }
+  return cache;
 }
 
 const finiteOr = (v: number, fallback: number): number => (Number.isFinite(v) ? v : fallback);
@@ -79,6 +137,8 @@ export class Live2DPhysicsEngine {
   /** Simulation clock: advances by stepSec per step (breeze, water wave). */
   private simTime = 0;
   private stepInput: ParamValues = createDefaultParams();
+  // Retained for API snapshot stability; snapshots live in physicsCaches Float64Array.
+  // oxlint-disable-next-line no-unused-private-class-members
   private lastStepInput: Record<string, number> | null = null;
   /** Latest physics outputs, shown until the next step. */
   private physicsOut: Record<string, number> = {};
@@ -152,6 +212,7 @@ export class Live2DPhysicsEngine {
       (c) => new MultiPendulumChain(c.nodes.map((n) => ({ ...n })))
     );
     this.outputIds = outputIdsOf(this.chainSpecs);
+    populatePhysicsCache(getPhysicsCache(this, this.chainSpecs), this.chainSpecs);
     for (const k of Object.keys(this.impulsePeak)) delete this.impulsePeak[k];
     this.stepSec = 1 / (fps && Number.isFinite(fps) && fps > 0 ? fps : 60);
     this.prevParams = {};
@@ -161,6 +222,8 @@ export class Live2DPhysicsEngine {
   private clearSteps(): void {
     this.accumulator = 0;
     this.lastStepInput = null;
+    const cache = physicsCaches.get(this);
+    if (cache) cache.hasLastInput = false;
     this.physicsOut = {};
     this.physicsPrevOut = {};
   }
@@ -243,18 +306,29 @@ export class Live2DPhysicsEngine {
       }
       if (this.accumulator >= this.stepSec) this.accumulator = 0; // a long stall: drop the backlog
       const frame = out as unknown as Record<string, number>;
+      const cache = getPhysicsCache(this, this.chainSpecs);
+      const keys = cache.inputKeys;
+      const lastInput = cache.lastInput;
+      const lastIsNum = cache.lastIsNum;
       if (steps > 0) {
-        const from = this.lastStepInput;
+        const hasFrom = cache.hasLastInput;
         for (let s = 1; s <= steps; s++) {
           // Each step reads the inputs at its own time: between the last frame and this one.
           const a = Math.min(1, (dt - this.accumulator - (steps - s) * this.stepSec) / dt);
           const stepIn = this.stepInput as unknown as Record<string, number>;
-          if (!from || a === 1) Object.assign(stepIn, frame);
-          else {
-            for (const key in frame) {
+          if (!hasFrom || a === 1) {
+            for (let k = 0; k < keys.length; k++) {
+              const key = keys[k];
+              stepIn[key] = frame[key];
+            }
+          } else {
+            for (let k = 0; k < keys.length; k++) {
+              const key = keys[k];
               const v = frame[key];
-              const f = from[key];
-              stepIn[key] = typeof v === 'number' && typeof f === 'number' ? f + (v - f) * a : v;
+              stepIn[key] =
+                typeof v === 'number' && lastIsNum[k] === 1
+                  ? lastInput[k] + (v - lastInput[k]) * a
+                  : v;
             }
           }
           this.simTime += this.stepSec;
@@ -265,7 +339,17 @@ export class Live2DPhysicsEngine {
           }
         }
       }
-      this.lastStepInput = { ...frame };
+      for (let k = 0; k < keys.length; k++) {
+        const v = frame[keys[k]];
+        if (typeof v === 'number') {
+          lastInput[k] = v;
+          lastIsNum[k] = 1;
+        } else {
+          lastInput[k] = NaN;
+          lastIsNum[k] = 0;
+        }
+      }
+      cache.hasLastInput = true;
       // This frame is `accumulator` seconds past the last step: extend the last step's motion
       // by that much (exactly the step's state when the frame lands on a step, as at 60 fps).
       const ahead = this.accumulator > 1e-9 ? this.accumulator / this.stepSec : 0;
@@ -280,7 +364,7 @@ export class Live2DPhysicsEngine {
           frame[id] = Math.max(-1, Math.min(1, v + (v - p) * ahead));
         else {
           const extrapolated = extendSoft(p, v, ahead);
-          const lim = outputClampOf(this.chainSpecs, id);
+          const lim = cache.outputClamps.get(id);
           frame[id] =
             lim !== undefined ? Math.max(-lim, Math.min(lim, extrapolated)) : extrapolated;
         }
@@ -363,15 +447,14 @@ export class Live2DPhysicsEngine {
         ? Math.max(-1.5, Math.min(1.5, externalForce.impulseY))
         : 0;
 
-    const signals: Record<PhysicsSignal, number> = {
-      breeze1,
-      breeze2,
-      aquatic,
-      gravityX: extGravX,
-      gravityY: extGravY,
-      shakeX: extImpX,
-      shakeY: extImpY,
-    };
+    const signals = getPhysicsCache(this, this.chainSpecs).signalsScratch;
+    signals.breeze1 = breeze1;
+    signals.breeze2 = breeze2;
+    signals.aquatic = aquatic;
+    signals.gravityX = extGravX;
+    signals.gravityY = extGravY;
+    signals.shakeX = extImpX;
+    signals.shakeY = extImpY;
     const params = out as unknown as Record<string, number>;
     const prev = this.prevParams;
     for (let ci = 0; ci < this.chainSpecs.length; ci++) {
@@ -544,8 +627,10 @@ export class Live2DPhysicsEngine {
     let fy = vby * 2.7 + vBreath * 13 + safeVy * 0.3 + shiftY * 18 + shiftZ * 11 + safeExtImpY * 22;
     let fx = -safeVbx * 1.45 - safeVbz * 1.8 - safeVx * 0.25 - shiftX * 16 - safeExtImpX * 18;
     // Clamp tracker spikes so a single noisy frame can't fling the mesh.
-    const fyMax = kY * 1.4;
-    const fxMax = kX * 1.4;
+    // Decoupled from 1/soft^2 so softer chests do not clip earlier, and high
+    // enough that 30 Hz sample-and-hold updates do not clip asymmetrically at 144 Hz.
+    const fyMax = 150 * 1.8;
+    const fxMax = 118 * 1.8;
     fy = fy > fyMax ? fyMax : fy < -fyMax ? -fyMax : fy;
     fx = fx > fxMax ? fxMax : fx < -fxMax ? -fxMax : fx;
 

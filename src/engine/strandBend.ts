@@ -124,11 +124,23 @@ export class Strand {
     rootDx: number,
     out: Out
   ): void {
+    this.updateScalars(inner[0], inner[1], outer[0], outer[1], rootDx, out);
+  }
+
+  /** Allocation-free scalar overload of `update`. */
+  updateScalars(
+    inner0: number,
+    inner1: number,
+    outer0: number,
+    outer1: number,
+    rootDx: number,
+    out: Out
+  ): void {
     const { outer: o, amp } = this.spec,
       r = this.rest,
       l = this.live;
-    const b1 = inner[0] + (outer[0] - inner[0]) * o,
-      b2 = inner[1] + (outer[1] - inner[1]) * o;
+    const b1 = inner0 + (outer0 - inner0) * o,
+      b2 = inner1 + (outer1 - inner1) * o;
     let carried = 0;
     if (this.parent) {
       carried = this.parent.map(r[0], r[1], this.seat, out);

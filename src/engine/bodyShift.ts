@@ -40,6 +40,10 @@ export class BodyShift {
   private chestY = 0.4;
   private upperSpan = 1;
   private verticalReach = 1;
+  /** Frame-hoisted torso kinematics written by `prepareFrameKinematics`. */
+  rollFactor = 0;
+  liftCoeff = 0;
+  squeezeX = 0;
 
   /**
    * @param waistX, waistY the body pivot (canvas px); defaults to the lower middle of the canvas

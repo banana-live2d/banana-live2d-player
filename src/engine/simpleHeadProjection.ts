@@ -2,7 +2,7 @@ import type { RigManifest } from '../types/live2d.ts';
 import { Role, type RigRole } from './rigRoles.ts';
 
 /** Maximum yaw rotation angle (radians) at full head turn (`|yaw| = 1`). */
-const SIMPLE_HEAD_TURN_RAD = 0.5;
+export const SIMPLE_HEAD_TURN_RAD = 0.5;
 /** Quadratic dome depth coefficient `c_z` in `z(u) = -c_z * u^2 / (1 + s_z * u^2)`. */
 const DOME_CURVATURE = 0.5;
 /** Saturation coefficient `s_z` keeping `|z'(u)| <= 3*sqrt(3)/8` globally on all of R. */
@@ -106,6 +106,42 @@ export function resolveSimpleHeadSpan(
  * Projects a rest-space head point `(x, y)` in eye-span coordinates relative to
  * `(x0, y0)` using a globally monotonic C∞ dome surface. Writes into `out`.
  */
+/** Clamps a normalized head angle to `[-1, 1]`, treating non-finite inputs as `0`. */
+export function clampSimpleHeadAngle(v: number): number {
+  const safe = Number.isFinite(v) ? v : 0;
+  return safe < -1 ? -1 : safe > 1 ? 1 : safe;
+}
+
+/**
+ * Projects a rest-space head point `(x, y)` using frame-hoisted `span`, `cosAngle`,
+ * `sinAngle`, and `clampedPitch`. Arithmetic order matches `projectSimpleHeadPoint`.
+ */
+export function projectSimpleHeadPointPrecomputed(
+  x: number,
+  y: number,
+  x0: number,
+  y0: number,
+  span: number,
+  cosAngle: number,
+  sinAngle: number,
+  clampedPitch: number,
+  depthZ: number,
+  out: [number, number] | Float32Array
+): void {
+  const u = (x - x0) / span;
+  const v = (y - y0) / span;
+  const u2 = u * u;
+  const invDenom = 1 / (1 + DOME_SATURATION * u2);
+  const z = -DOME_CURVATURE * u2 * invDenom;
+  const uPrime = u * cosAngle + (z + depthZ) * sinAngle;
+  const vPrime =
+    v -
+    clampedPitch * (PITCH_SHIFT_BASE + PITCH_SHIFT_DEPTH * depthZ) +
+    clampedPitch * PITCH_CURVE_COEFF * u2 * invDenom;
+  out[0] = x0 + uPrime * span;
+  out[1] = y0 + vPrime * span;
+}
+
 export function projectSimpleHeadPoint(
   x: number,
   y: number,
@@ -117,21 +153,19 @@ export function projectSimpleHeadPoint(
   depthZ: number,
   out: [number, number] | Float32Array
 ): void {
-  const safeYaw = Number.isFinite(yaw) ? yaw : 0;
-  const safePitch = Number.isFinite(pitch) ? pitch : 0;
-  const clampedYaw = safeYaw < -1 ? -1 : safeYaw > 1 ? 1 : safeYaw;
-  const clampedPitch = safePitch < -1 ? -1 : safePitch > 1 ? 1 : safePitch;
-  const u = (x - x0) / span;
-  const v = (y - y0) / span;
-  const u2 = u * u;
-  const invDenom = 1 / (1 + DOME_SATURATION * u2);
-  const z = -DOME_CURVATURE * u2 * invDenom;
+  const clampedYaw = clampSimpleHeadAngle(yaw);
+  const clampedPitch = clampSimpleHeadAngle(pitch);
   const angle = SIMPLE_HEAD_TURN_RAD * clampedYaw;
-  const uPrime = u * Math.cos(angle) + (z + depthZ) * Math.sin(angle);
-  const vPrime =
-    v -
-    clampedPitch * (PITCH_SHIFT_BASE + PITCH_SHIFT_DEPTH * depthZ) +
-    clampedPitch * PITCH_CURVE_COEFF * u2 * invDenom;
-  out[0] = x0 + uPrime * span;
-  out[1] = y0 + vPrime * span;
+  projectSimpleHeadPointPrecomputed(
+    x,
+    y,
+    x0,
+    y0,
+    span,
+    Math.cos(angle),
+    Math.sin(angle),
+    clampedPitch,
+    depthZ,
+    out
+  );
 }

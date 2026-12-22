@@ -519,12 +519,13 @@ describe('Live2DWebGLRenderer hot-path hoisting and SkullSurface.evalEdgesAt', (
     skull.profile = { ...skull.profile, L: new Float32Array([-3, -2, -1]) };
     raw.drawPartMesh(face, 1, 0, 0, 0, 0);
     expect(evalSpy.mock.calls.length).toBe(firstCalls * 2);
-    expect(uploaded).toEqual([-4, -4, -3]);
+    expect(uploaded).toEqual([-4, -3]);
 
-    // resetGlStateCache invalidates faceEdgeProfile so context restore / rig swap repopulates.
+    // resetGlStateCache invalidates faceEdgeProfile and upload cache so context restore / rig swap re-uploads.
     raw.resetGlStateCache();
     raw.drawPartMesh(face, 1, 0, 0, 0, 0);
     expect(evalSpy.mock.calls.length).toBe(firstCalls * 3);
+    expect(uploaded).toEqual([-4, -3, -3]);
   });
 
   it('hoists CAT_EAR skull anchor once per part, preserves headAnchor without clobbering, and clears on error', () => {
