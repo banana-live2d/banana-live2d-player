@@ -108,6 +108,7 @@ export class WebcamFaceTracker {
   readCameraFps() {}
   rebasePosition(_) {}
   async attachVideo(_) {}
+  clearPose() {}
   clearFrameHistory() {}
   discardCachedFrame() {}
   calibrateOnNextPose(_) {}

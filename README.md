@@ -148,7 +148,7 @@ await tracker.setCaptureFpsLimit(trackingConfig.webcamFpsLimit)
 await tracker.start(videoEl)
 tracker.calibrateNeutral()
 
-// Inside your render loop:
+// Inside your render loop, once per drawn frame (motion between camera frames is filled in):
 // telemetry.cameraFps: camera frames per second reaching the page. telemetry.fps: detections per second.
 const { params, telemetry } = tracker.step(trackingConfig)
 if (params) {

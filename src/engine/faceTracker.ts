@@ -60,6 +60,14 @@ interface FaceTrackerRuntimeState {
   lastCameraFrameAt: number;
   /** Aspect ratio of the frames the position baseline belongs to, 0 before the first pose. */
   poseAspect: number;
+  /** Parameters handed to the host, moving from `blendFrom` to the newest detection. */
+  shown: Partial<ParamValues>;
+  blendFrom: Partial<ParamValues>;
+  blendStartMs: number;
+  blendMs: number;
+  /** Average time between detections, 0 before the first gap. */
+  detectionGapMs: number;
+  lastCallMs: number;
 }
 
 const faceTrackerRuntimeStates = new WeakMap<WebcamFaceTracker, FaceTrackerRuntimeState>();
@@ -77,6 +85,12 @@ function getFaceTrackerRuntimeState(tracker: WebcamFaceTracker): FaceTrackerRunt
       cameraFpsSince: -1,
       lastCameraFrameAt: -1,
       poseAspect: 0,
+      shown: {},
+      blendFrom: {},
+      blendStartMs: 0,
+      blendMs: 0,
+      detectionGapMs: 0,
+      lastCallMs: 0,
     };
     faceTrackerRuntimeStates.set(tracker, state);
   }
@@ -127,6 +141,43 @@ function measureCameraFps(state: FaceTrackerRuntimeState, now: number, frames: n
   }
   state.cameraFpsSince = now;
   state.cameraFpsFrames = frames;
+}
+
+/** Longest gap between detections that is still filled in; a longer one would only add delay. */
+const MAX_BLEND_MS = 100;
+
+/**
+ * Starts moving the shown parameters to a new detection, over the average time between detections:
+ * the last gap alone is uneven, and ending early would hold the head still for a frame. A host
+ * that draws no frame between two detections gets each one at once, with no added delay.
+ */
+function startBlend(
+  state: FaceTrackerRuntimeState,
+  previousDetectionMs: number,
+  previousCallMs: number,
+  now: number
+): void {
+  const gap = Math.min(now - previousDetectionMs, MAX_BLEND_MS);
+  state.detectionGapMs = state.detectionGapMs
+    ? state.detectionGapMs + (gap - state.detectionGapMs) * 0.2
+    : gap;
+  state.blendFrom = { ...state.shown };
+  state.blendStartMs = previousCallMs;
+  state.blendMs = previousCallMs > previousDetectionMs ? state.detectionGapMs : 0;
+}
+
+function stepBlend(
+  state: FaceTrackerRuntimeState,
+  target: Partial<ParamValues>,
+  now: number
+): Partial<ParamValues> {
+  const progress = state.blendMs > 0 ? clamp((now - state.blendStartMs) / state.blendMs, 0, 1) : 1;
+  for (const key of Object.keys(target) as ParamId[]) {
+    const to = target[key] as number;
+    const from = state.blendFrom[key] ?? to;
+    state.shown[key] = progress === 1 ? to : from + (to - from) * progress;
+  }
+  return state.shown;
 }
 
 function createIdleTelemetry(active: boolean, fps: number, cameraFps?: number): TrackingTelemetry {
@@ -601,11 +652,19 @@ export class WebcamFaceTracker {
     }
   }
 
+  private clearPose(): void {
+    this.smoothed = {};
+    const state = getFaceTrackerRuntimeState(this);
+    state.shown = {};
+    state.blendFrom = {};
+    state.detectionGapMs = 0;
+  }
+
   private clearFrameHistory(): void {
     this.latestLandmarks = [];
     this.lastTelemetry = null;
     this.filters.clear();
-    this.smoothed = {};
+    this.clearPose();
     this.hasPoseSample = false;
     this.frameCounter = 0;
     this.currentFps = 0;
@@ -798,6 +857,10 @@ export class WebcamFaceTracker {
     return this.running;
   }
 
+  /**
+   * Call once per drawn frame. Detections arrive at the camera rate, so between two of them the
+   * parameters move toward the newest one instead of holding still and then jumping.
+   */
   public step(
     config: FaceTrackingConfig,
     options?: { petEyeCompensation?: boolean }
@@ -837,7 +900,7 @@ export class WebcamFaceTracker {
       this.lastVideoFrameSeq = -1;
       this.latestLandmarks = [];
       this.lastTelemetry = null;
-      this.smoothed = {};
+      this.clearPose();
       return {
         params: null,
         telemetry: createIdleTelemetry(this.running, this.running ? this.currentFps : 0),
@@ -845,6 +908,9 @@ export class WebcamFaceTracker {
     }
 
     const now = performance.now();
+    const blend = getFaceTrackerRuntimeState(this);
+    const previousCallMs = blend.lastCallMs;
+    blend.lastCallMs = now;
     const usesVideoFrameWatcher = this.videoFrameVideo === this.video;
     const hasNewVideoFrame = usesVideoFrameWatcher
       ? this.videoFrameSeq !== this.lastVideoFrameSeq
@@ -857,7 +923,7 @@ export class WebcamFaceTracker {
         };
       }
       return {
-        params: Object.keys(this.smoothed).length ? this.smoothed : null,
+        params: Object.keys(this.smoothed).length ? stepBlend(blend, this.smoothed, now) : null,
         telemetry: {
           ...this.lastTelemetry,
           fps: this.currentFps,
@@ -867,6 +933,7 @@ export class WebcamFaceTracker {
     }
 
     const dt = Math.min(Math.max((now - this.lastStepMs) / 1000, 0.004), 0.1);
+    startBlend(blend, this.lastStepMs, previousCallMs, now);
     this.lastStepMs = now;
     this.lastVideoTime = this.video.currentTime;
     this.lastVideoFrameSeq = this.videoFrameSeq;
@@ -880,7 +947,7 @@ export class WebcamFaceTracker {
     } catch {
       this.latestLandmarks = [];
       this.lastTelemetry = null;
-      this.smoothed = {};
+      this.clearPose();
       return {
         params: null,
         telemetry: createIdleTelemetry(true, this.currentFps, this.readCameraFps()),
@@ -901,7 +968,7 @@ export class WebcamFaceTracker {
     if (!hasFace) {
       this.latestLandmarks = [];
       this.lastTelemetry = null;
-      this.smoothed = {};
+      this.clearPose();
       return {
         params: null,
         telemetry: createIdleTelemetry(true, this.currentFps, this.readCameraFps()),
@@ -1023,6 +1090,7 @@ export class WebcamFaceTracker {
       confirmCalibration = pending.confirm;
       this.calibrateNeutral();
       this.filters.clear();
+      blend.blendFrom = {};
       eyeGaze = computeEyeAndGazeParams({
         ...eyeInput,
         calibrationGazeX: eyeGaze.rawGazeX,
@@ -1174,7 +1242,7 @@ export class WebcamFaceTracker {
     confirmCalibration?.(telemetry);
 
     return {
-      params: this.smoothed,
+      params: stepBlend(blend, this.smoothed, now),
       telemetry,
     };
   }
