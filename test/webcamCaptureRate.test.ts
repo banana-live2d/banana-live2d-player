@@ -83,29 +83,22 @@ afterEach(() => {
 });
 
 describe('webcam capture frame rate', () => {
-  it.each<[WebcamFpsLimit, number]>([
+  it.each<[WebcamFpsLimit | undefined, number]>([
+    [undefined, 60],
     [0, 60],
     [60, 60],
     [30, 30],
-  ])('opens the camera for cap %i at %i FPS', async (limit, fps) => {
+  ])('captures for cap %s at %i FPS', async (limit, fps) => {
     const camera = createCamera();
     const tracker = createTracker();
-    await tracker.setCaptureFpsLimit(limit);
+    if (limit !== undefined) await tracker.setCaptureFpsLimit(limit);
     await tracker.start(asElement(createVideo()));
 
-    expect(camera.opened).toHaveLength(1);
-    expect(camera.opened[0].frameRate).toEqual({ ideal: fps });
-    // 60 FPS stays a preference, so a 30 FPS camera still opens.
-    expect(camera.opened[0].advanced?.[0].frameRate).toEqual(fps === 60 ? { min: 50 } : undefined);
-    expect(camera.applied).toHaveLength(0);
-    tracker.stop();
-  });
-
-  it('asks for 60 FPS when no cap was ever set', async () => {
-    const camera = createCamera();
-    const tracker = createTracker();
-    await tracker.start(asElement(createVideo()));
-    expect(camera.opened[0].frameRate).toEqual({ ideal: 60 });
+    // A 60 FPS preference while opening could select a different device.
+    expect(camera.opened.map((c) => c.frameRate)).toEqual([{ ideal: 30 }]);
+    expect(camera.opened[0].advanced).toBeUndefined();
+    expect(camera.applied.map((c) => c.frameRate)).toEqual(fps === 60 ? [{ ideal: 60 }] : []);
+    if (fps === 60) expect(camera.applied[0].advanced?.[0].frameRate).toEqual({ min: 50 });
     tracker.stop();
   });
 
@@ -115,12 +108,16 @@ describe('webcam capture frame rate', () => {
     await tracker.start(asElement(createVideo()));
 
     await tracker.setCaptureFpsLimit(60);
-    expect(camera.applied).toHaveLength(0);
+    expect(camera.applied).toHaveLength(1);
     await tracker.setCaptureFpsLimit(30);
     await tracker.setCaptureFpsLimit(30);
     await tracker.setCaptureFpsLimit(0);
 
-    expect(camera.applied.map((c) => c.frameRate)).toEqual([{ ideal: 30 }, { ideal: 60 }]);
+    expect(camera.applied.map((c) => c.frameRate)).toEqual([
+      { ideal: 60 },
+      { ideal: 30 },
+      { ideal: 60 },
+    ]);
     expect(camera.opened).toHaveLength(1);
     expect(tracker.isRunning()).toBe(true);
     tracker.stop();
@@ -130,13 +127,14 @@ describe('webcam capture frame rate', () => {
     const camera = createCamera();
     camera.holdPrompt();
     const tracker = createTracker();
-    const starting = tracker.start(asElement(createVideo()));
     await tracker.setCaptureFpsLimit(30);
+    const starting = tracker.start(asElement(createVideo()));
+    await tracker.setCaptureFpsLimit(60);
     expect(camera.applied).toHaveLength(0);
     camera.allow();
     await starting;
 
-    expect(camera.applied.map((c) => c.frameRate)).toEqual([{ ideal: 30 }]);
+    expect(camera.applied.map((c) => c.frameRate)).toEqual([{ ideal: 60 }]);
     tracker.stop();
   });
 
@@ -150,7 +148,11 @@ describe('webcam capture frame rate', () => {
 
     camera.refuseChanges(false);
     await tracker.setCaptureFpsLimit(30);
-    expect(camera.applied).toHaveLength(2);
+    expect(camera.applied.map((c) => c.frameRate)).toEqual([
+      { ideal: 60 },
+      { ideal: 30 },
+      { ideal: 30 },
+    ]);
     tracker.stop();
   });
 
@@ -171,5 +173,64 @@ describe('webcam capture frame rate', () => {
 
     tracker.stop();
     expect(tracker.step(config).telemetry.cameraFps).toBeUndefined();
+  });
+
+  it('reports 0 when a camera stops sending frames without ending', async () => {
+    createCamera(60);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const video = createVideo();
+    const tracker = createTracker();
+    await tracker.start(asElement(video));
+    for (let i = 0; i <= 60; i += 1) video.emitFrame(1000 + i * (1000 / 60), i);
+    clock.mockReturnValue(2000);
+    expect(tracker.step(config).telemetry.cameraFps).toBe(60);
+    clock.mockReturnValue(4000);
+    expect(tracker.step(config).telemetry.cameraFps).toBe(0);
+    tracker.stop();
+    clock.mockRestore();
+  });
+
+  it('keeps the body still when a new camera mode crops the picture', async () => {
+    createCamera();
+    const video = createVideo();
+    const tracker = createTracker();
+    let position = [0, 0, -40];
+    Object.assign(tracker, {
+      landmarker: {
+        detectForVideo: () => ({
+          faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
+          faceBlendshapes: [{ categories: [] }],
+          facialTransformationMatrixes: [
+            { data: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...position, 1]) },
+          ],
+        }),
+        close() {},
+      },
+    });
+    let frame = 0;
+    const see = (next: number[]) => {
+      position = next;
+      frame += 1;
+      video.emitFrame(frame * 33, frame);
+      return tracker.step({ ...config, smoothing: 0 }).params;
+    };
+    await tracker.start(asElement(video));
+    see([4, 2, -40]);
+    tracker.calibrateNeutral();
+    for (let i = 0; i < 500; i += 1) see([4, 2, -40]);
+
+    // 4:3 to a vertically cropped 16:9 picture: the same person looks a quarter closer.
+    video.videoWidth = 1280;
+    video.videoHeight = 720;
+    for (let i = 0; i < 30; i += 1) see([4, 2, -30]);
+    const still = see([4, 2, -30]);
+    expect(still?.ParamBodyPosX).toBeCloseTo(0, 3);
+    expect(still?.ParamBodyPosY).toBeCloseTo(0, 3);
+    expect(still?.ParamBodyPosZ).toBeCloseTo(0, 3);
+
+    // Really leaning in still registers.
+    for (let i = 0; i < 30; i += 1) see([4, 2, -22]);
+    expect(see([4, 2, -22])?.ParamBodyPosZ).toBeGreaterThan(0.3);
+    tracker.stop();
   });
 });

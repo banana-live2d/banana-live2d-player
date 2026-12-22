@@ -39,6 +39,7 @@ export class WebcamFaceTracker {
   async setCaptureFpsLimit(_) {}
   async applyCaptureFps() {}
   readCameraFps() {}
+  rebasePosition(_) {}
   async attachVideo(_) {}
   clearFrameHistory() {}
   discardCachedFrame() {}

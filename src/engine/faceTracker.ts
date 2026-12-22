@@ -57,6 +57,9 @@ interface FaceTrackerRuntimeState {
   cameraFps: number;
   cameraFpsFrames: number;
   cameraFpsSince: number;
+  lastCameraFrameAt: number;
+  /** Aspect ratio of the frames the position baseline belongs to, 0 before the first pose. */
+  poseAspect: number;
 }
 
 const faceTrackerRuntimeStates = new WeakMap<WebcamFaceTracker, FaceTrackerRuntimeState>();
@@ -72,6 +75,8 @@ function getFaceTrackerRuntimeState(tracker: WebcamFaceTracker): FaceTrackerRunt
       cameraFps: 0,
       cameraFpsFrames: 0,
       cameraFpsSince: -1,
+      lastCameraFrameAt: -1,
+      poseAspect: 0,
     };
     faceTrackerRuntimeStates.set(tracker, state);
   }
@@ -108,9 +113,11 @@ function resetCameraFps(state: FaceTrackerRuntimeState): void {
   state.cameraFps = 0;
   state.cameraFpsFrames = 0;
   state.cameraFpsSince = -1;
+  state.lastCameraFrameAt = -1;
 }
 
 function measureCameraFps(state: FaceTrackerRuntimeState, now: number, frames: number): void {
+  state.lastCameraFrameAt = performance.now();
   const elapsed = now - state.cameraFpsSince;
   const counted = frames - state.cameraFpsFrames;
   if (state.cameraFpsSince >= 0 && elapsed >= 0 && elapsed < 1000 && counted >= 0) return;
@@ -438,7 +445,6 @@ export class WebcamFaceTracker {
     this.stop();
     const session = this.sessionSeq;
     const state = getFaceTrackerRuntimeState(this);
-    const captureFps = captureFpsFor(state.captureFpsLimit);
     this.video = videoEl;
 
     try {
@@ -448,7 +454,9 @@ export class WebcamFaceTracker {
 
       const cameraPromise = navigator.mediaDevices
         .getUserMedia({
-          video: createCameraConstraints(captureFps),
+          // Always open at 30: a 60 FPS preference here could pick another device, such as a virtual
+          // camera. The rate is raised below, on the camera that was chosen.
+          video: createCameraConstraints(30),
           audio: false,
         })
         .then(async (stream) => {
@@ -476,10 +484,9 @@ export class WebcamFaceTracker {
             onEnded?.();
             return;
           }
-          state.requestedCaptureFps = captureFps;
-          // The cap may have changed while the permission prompt was open.
-          void this.applyCaptureFps();
+          state.requestedCaptureFps = 30;
           await this.attachVideo(this.video ?? videoEl);
+          if (session === this.sessionSeq) void this.applyCaptureFps();
         });
 
       const landmarkerPromise = this.initLandmarker(session);
@@ -499,8 +506,7 @@ export class WebcamFaceTracker {
   }
 
   /**
-   * Sets the frame rate cap the camera is opened with, and moves a camera that is already running
-   * to it. `30` captures at 30 FPS; `60` and `0` (unlimited) capture at 60 FPS where the camera
+   * Sets the frame rate cap for the camera, now if it is running and otherwise on `start()`. `30` captures at 30 FPS; `60` and `0` (unlimited) capture at 60 FPS where the camera
    * supports it. Never rejects: a camera that refuses the change keeps its current mode.
    */
   public async setCaptureFpsLimit(limit: WebcamFpsLimit): Promise<void> {
@@ -529,10 +535,28 @@ export class WebcamFaceTracker {
 
   /** Measured input rate, or the rate the track reports until the first measurement is in. */
   private readCameraFps(): number | undefined {
-    const measured = getFaceTrackerRuntimeState(this).cameraFps;
-    if (measured > 0) return measured;
+    const { cameraFps, lastCameraFrameAt } = getFaceTrackerRuntimeState(this);
+    if (lastCameraFrameAt >= 0 && performance.now() - lastCameraFrameAt > 2000) return 0;
+    if (cameraFps > 0) return cameraFps;
     const reported = this.stream?.getVideoTracks?.()[0]?.getSettings?.().frameRate;
     return reported && Number.isFinite(reported) ? Math.round(reported) : undefined;
+  }
+
+  /**
+   * Moves the position baseline to a new framing. Another camera mode can crop the picture
+   * differently, which changes the estimated distance although the user did not move.
+   */
+  private rebasePosition(raw: { x: number; y: number; z: number }): void {
+    const cal = this.calibration;
+    const last = this.lastRawPose;
+    if (!cal.posZ) return;
+    const oldDist = Math.abs(cal.posZ);
+    // Without a pose from the old framing, take the current position as neutral.
+    const known = Boolean(last.posZ);
+    cal.posZ = known ? (raw.z * cal.posZ) / (last.posZ as number) : raw.z;
+    const scale = known ? Math.abs(cal.posZ) / oldDist : 0;
+    if (cal.posX !== undefined) cal.posX = raw.x - (last.posX - cal.posX) * scale;
+    if (cal.posY !== undefined) cal.posY = raw.y - (last.posY - cal.posY) * scale;
   }
 
   public async attachVideo(videoEl: HTMLVideoElement): Promise<void> {
@@ -911,6 +935,12 @@ export class WebcamFaceTracker {
         if (Number.isFinite(mat[13])) rawPosY = trans.y;
         if (Number.isFinite(mat[14]) && mat[14] !== 0) {
           rawPosZ = trans.z;
+          const state = getFaceTrackerRuntimeState(this);
+          const aspect = this.video.videoWidth / this.video.videoHeight;
+          if (state.poseAspect > 0 && Math.abs(aspect / state.poseAspect - 1) > 0.02) {
+            this.rebasePosition({ x: rawPosX, y: rawPosY, z: trans.z });
+          }
+          state.poseAspect = aspect;
           // Auto-baseline initial seating depth on the first valid matrix frame so startup stays neutral at 0.
           if (this.calibration.posZ === undefined) {
             this.calibration.posZ = rawPosZ;
