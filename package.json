@@ -1,6 +1,6 @@
 {
   "name": "banana-live2d-player",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "WebGL2 2.5D character player with spring-pendulum physics, lip sync, and face tracking.",
   "keywords": [
     "avatar",
