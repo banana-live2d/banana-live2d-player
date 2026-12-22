@@ -53,6 +53,9 @@ interface FaceTrackerRuntimeState {
   captureFpsLimit: WebcamFpsLimit;
   /** Frame rate last requested from the live camera track, or null when none is confirmed. */
   requestedCaptureFps: number | null;
+  applyFpsToken: number;
+  applyingCaptureFpsStream: MediaStream | null;
+  applyingCaptureFpsPromise: Promise<void> | null;
   /** Camera frames per second that reach the page, 0 until a full measuring window has passed. */
   cameraFps: number;
   cameraFpsFrames: number;
@@ -80,6 +83,9 @@ function getFaceTrackerRuntimeState(tracker: WebcamFaceTracker): FaceTrackerRunt
       rvfcToken: 0,
       captureFpsLimit: 0,
       requestedCaptureFps: null,
+      applyFpsToken: 0,
+      applyingCaptureFpsStream: null,
+      applyingCaptureFpsPromise: null,
       cameraFps: 0,
       cameraFpsFrames: 0,
       cameraFpsSince: -1,
@@ -568,20 +574,50 @@ export class WebcamFaceTracker {
   private async applyCaptureFps(): Promise<void> {
     const state = getFaceTrackerRuntimeState(this);
     const stream = this.stream;
-    const captureFps = captureFpsFor(state.captureFpsLimit);
-    if (!stream || state.requestedCaptureFps === captureFps) return;
-    const track = stream.getVideoTracks()[0];
-    if (!track || typeof track.applyConstraints !== 'function') return;
-    state.requestedCaptureFps = captureFps;
-    try {
-      await track.applyConstraints(createCameraConstraints(captureFps));
-    } catch {
-      // Forget the request so that choosing the cap again retries it.
-      if (this.stream === stream && state.requestedCaptureFps === captureFps) {
-        state.requestedCaptureFps = null;
-      }
+    if (!stream) return;
+    if (state.applyingCaptureFpsPromise && state.applyingCaptureFpsStream === stream) {
+      await state.applyingCaptureFpsPromise;
+      return;
     }
-    if (this.stream === stream) resetCameraFps(state);
+
+    const token = ++state.applyFpsToken;
+    let done = false;
+    const run = (async () => {
+      try {
+        while (this.stream === stream) {
+          const captureFps = captureFpsFor(state.captureFpsLimit);
+          if (state.requestedCaptureFps === captureFps) return;
+          const track = stream.getVideoTracks()[0];
+          if (!track || typeof track.applyConstraints !== 'function') return;
+          state.requestedCaptureFps = captureFps;
+          let failed = false;
+          try {
+            await track.applyConstraints(createCameraConstraints(captureFps));
+          } catch {
+            failed = true;
+            // Forget the request so that choosing the cap again retries it.
+            if (this.stream === stream && state.requestedCaptureFps === captureFps) {
+              state.requestedCaptureFps = null;
+            }
+          }
+          if (this.stream !== stream) return;
+          resetCameraFps(state);
+          // Exit on failure unless a newer cap arrived mid-flight; converge to the latest target.
+          if (failed && captureFpsFor(state.captureFpsLimit) === captureFps) return;
+        }
+      } finally {
+        done = true;
+        if (state.applyFpsToken === token) {
+          state.applyingCaptureFpsPromise = null;
+          state.applyingCaptureFpsStream = null;
+        }
+      }
+    })();
+    if (!done && state.applyFpsToken === token) {
+      state.applyingCaptureFpsStream = stream;
+      state.applyingCaptureFpsPromise = run;
+    }
+    await run;
   }
 
   /** Measured input rate, or the rate the track reports until the first measurement is in. */
@@ -657,6 +693,8 @@ export class WebcamFaceTracker {
     const state = getFaceTrackerRuntimeState(this);
     state.shown = {};
     state.blendFrom = {};
+    state.blendStartMs = 0;
+    state.blendMs = 0;
     state.detectionGapMs = 0;
   }
 
@@ -714,6 +752,11 @@ export class WebcamFaceTracker {
     const state = getFaceTrackerRuntimeState(this);
     state.attachSeq += 1;
     state.requestedCaptureFps = null;
+    state.applyFpsToken += 1;
+    state.applyingCaptureFpsStream = null;
+    state.applyingCaptureFpsPromise = null;
+    state.poseAspect = 0;
+    state.lastCallMs = 0;
     this.running = false;
     this.pendingCalibration = null;
     this.clearVideoFrameWatcher();

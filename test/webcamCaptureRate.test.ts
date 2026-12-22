@@ -233,4 +233,102 @@ describe('webcam capture frame rate', () => {
     expect(see([4, 2, -22])?.ParamBodyPosZ).toBeGreaterThan(0.3);
     tracker.stop();
   });
+
+  it('serializes overlapping cap switches and converges to the latest target', async () => {
+    const applied: MediaTrackConstraints[] = [];
+    const pending: Array<{ resolve: () => void; reject: (err: unknown) => void }> = [];
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const track = {
+      readyState: 'live',
+      stop() {},
+      addEventListener() {},
+      removeEventListener() {},
+      getSettings: () => ({ frameRate: 30 }),
+      applyConstraints(constraints: MediaTrackConstraints) {
+        applied.push(constraints);
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        return new Promise<void>((resolve, reject) => {
+          pending.push({
+            resolve: () => {
+              inFlight -= 1;
+              resolve();
+            },
+            reject: (err) => {
+              inFlight -= 1;
+              reject(err);
+            },
+          });
+        });
+      },
+    };
+    const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: async () => stream },
+    });
+
+    const tracker = createTracker();
+    await tracker.setCaptureFpsLimit(30);
+    await tracker.start(asElement(createVideo()));
+    expect(applied).toHaveLength(0);
+
+    // Trigger 60 -> 30 while the 60 request is still in-flight (and then fails).
+    const first = tracker.setCaptureFpsLimit(60);
+    const second = tracker.setCaptureFpsLimit(30);
+    expect(applied.map((c) => c.frameRate)).toEqual([{ ideal: 60 }]);
+    expect(maxConcurrent).toBe(1);
+
+    pending.shift()?.reject(new DOMException('refused', 'OverconstrainedError'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(applied.map((c) => c.frameRate)).toEqual([{ ideal: 60 }, { ideal: 30 }]);
+    expect(maxConcurrent).toBe(1);
+
+    pending.shift()?.resolve();
+    await Promise.all([first, second]);
+    expect(applied.map((c) => c.frameRate)).toEqual([{ ideal: 60 }, { ideal: 30 }]);
+    tracker.stop();
+  });
+
+  it('resets poseAspect across stop() so reopening a different aspect ratio does not rebase frame 1', async () => {
+    createCamera();
+    const video = createVideo();
+    const tracker = createTracker();
+    let position = [0, 0, -40];
+    Object.assign(tracker, {
+      landmarker: {
+        detectForVideo: () => ({
+          faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
+          faceBlendshapes: [{ categories: [] }],
+          facialTransformationMatrixes: [
+            { data: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...position, 1]) },
+          ],
+        }),
+        close() {},
+      },
+    });
+    let frame = 0;
+    const see = (next: number[]) => {
+      position = next;
+      frame += 1;
+      video.emitFrame(frame * 33, frame);
+      return tracker.step({ ...config, smoothing: 0 }).params;
+    };
+
+    // Session 1: 4:3 with calibrated neutral at z = -40
+    await tracker.start(asElement(video));
+    see([0, 0, -40]);
+    tracker.calibrateNeutral();
+    tracker.stop();
+
+    // Session 2: reopen directly in 16:9 at a closer pose z = -30 (different camera/session)
+    // Because poseAspect was cleared in stop(), explicit calibration stays at -40 rather than rebasing to -30.
+    video.videoWidth = 1280;
+    video.videoHeight = 720;
+    await tracker.start(asElement(video));
+    for (let i = 0; i < 30; i += 1) see([0, 0, -30]);
+    expect(see([0, 0, -30])?.ParamBodyPosZ).toBeGreaterThan(0.2);
+    tracker.stop();
+  });
 });
