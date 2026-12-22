@@ -322,7 +322,10 @@ export interface FaceTrackingConfig {
   micLipSpeed: number;
   showLandmarks: boolean;
   audioLipSync: boolean;
-  /** Optional FPS cap when webcam tracking is active (`0` = unlimited). */
+  /**
+   * Optional FPS cap when webcam tracking is active (`0` = unlimited). It paces the host's loop;
+   * pass it to `WebcamFaceTracker.setCaptureFpsLimit()` as well to set the camera's own rate.
+   */
   webcamFpsLimit: WebcamFpsLimit;
 }
 
@@ -401,7 +404,13 @@ export const createDefaultTrackingConfig = (
 
 export interface TrackingTelemetry {
   active: boolean;
+  /** Face detections per second. */
   fps: number;
+  /**
+   * Webcam frames per second that really reach the page. A dim room, the camera or a busy machine
+   * can keep it below the requested rate. Unset for sources without a camera track.
+   */
+  cameraFps?: number;
   faceDetected: boolean;
   confidence: number;
   headYaw: number;

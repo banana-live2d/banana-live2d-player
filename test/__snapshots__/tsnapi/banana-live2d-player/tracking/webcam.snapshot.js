@@ -36,6 +36,9 @@ export class WebcamFaceTracker {
   constructor(_) {}
   async initLandmarker(_) {}
   async start(_, _, _) {}
+  async setCaptureFpsLimit(_) {}
+  async applyCaptureFps() {}
+  readCameraFps() {}
   async attachVideo(_) {}
   clearFrameHistory() {}
   discardCachedFrame() {}

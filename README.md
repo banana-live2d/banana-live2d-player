@@ -141,11 +141,16 @@ const tracker = new WebcamFaceTracker({
   // modelAssetPath: '/mediapipe/face_landmarker.task',
 })
 
+// Camera rate: 30 captures at 30 FPS; 60 and 0 (unlimited, the default) at 60 FPS where supported.
+// Can also be called while tracking runs.
+await tracker.setCaptureFpsLimit(trackingConfig.webcamFpsLimit)
+
 await tracker.start(videoEl)
 tracker.calibrateNeutral()
 
 // Inside your render loop:
-const { params } = tracker.step(trackingConfig)
+// telemetry.cameraFps: camera frames per second reaching the page. telemetry.fps: detections per second.
+const { params, telemetry } = tracker.step(trackingConfig)
 if (params) {
   player.setParams(params)
 }
