@@ -37,6 +37,8 @@ export interface WebcamFaceTrackerOptions {
   wasmPath?: string;
   /** Path or URL to face_landmarker.task. Defaults to './mediapipe/face_landmarker.task'. */
   modelAssetPath?: string;
+  /** Opens the camera on every `start()`, for example to add a `deviceId`. Defaults to `navigator.mediaDevices.getUserMedia`. */
+  getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
 }
 
 const DEFAULT_WEBCAM_DEPTH_Z = -40;
@@ -458,10 +460,12 @@ export class WebcamFaceTracker {
   private latestLandmarks: Array<{ x: number; y: number; z: number }> = [];
   private hasPoseSample = false;
   private posZAutoSeeded = false;
+  private readonly getUserMediaImpl?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
 
   constructor(options?: WebcamFaceTrackerOptions) {
     this.wasmPath = options?.wasmPath || WASM_LOCAL;
     this.modelAssetPath = options?.modelAssetPath || MODEL_LOCAL;
+    this.getUserMediaImpl = options?.getUserMedia;
   }
 
   private async initLandmarker(session: number): Promise<void> {
@@ -505,46 +509,50 @@ export class WebcamFaceTracker {
     this.video = videoEl;
 
     try {
-      if (!navigator.mediaDevices?.getUserMedia) {
+      const requestUserMedia =
+        this.getUserMediaImpl ??
+        (navigator.mediaDevices?.getUserMedia
+          ? (constraints: MediaStreamConstraints) =>
+              navigator.mediaDevices.getUserMedia(constraints)
+          : null);
+      if (!requestUserMedia) {
         throw new Error(unsupportedMessage);
       }
 
-      const cameraPromise = navigator.mediaDevices
-        .getUserMedia({
-          // Always open at 30: a 60 FPS preference here could pick another device, such as a virtual
-          // camera. The rate is raised below, on the camera that was chosen.
-          video: createCameraConstraints(30),
-          audio: false,
-        })
-        .then(async (stream) => {
-          if (session !== this.sessionSeq) {
-            stream.getTracks().forEach((track) => track.stop());
-            return;
-          }
+      const cameraPromise = requestUserMedia({
+        // Always open at 30: a 60 FPS preference here could pick another device, such as a virtual
+        // camera. The rate is raised below, on the camera that was chosen.
+        video: createCameraConstraints(30),
+        audio: false,
+      }).then(async (stream) => {
+        if (session !== this.sessionSeq) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
 
-          this.stream = stream;
-          const videoTracks = stream.getVideoTracks();
-          for (const track of videoTracks) {
-            if (typeof track.addEventListener !== 'function') continue;
-            const handleEnded = () => {
-              if (this.sessionSeq !== session) return;
-              this.stop();
-              onEnded?.();
-            };
-            track.addEventListener('ended', handleEnded, { once: true });
-            if (typeof track.removeEventListener === 'function') {
-              this.trackEndedCleanups.push(() => track.removeEventListener('ended', handleEnded));
-            }
-          }
-          if (videoTracks.some((track) => track.readyState === 'ended')) {
+        this.stream = stream;
+        const videoTracks = stream.getVideoTracks();
+        for (const track of videoTracks) {
+          if (typeof track.addEventListener !== 'function') continue;
+          const handleEnded = () => {
+            if (this.sessionSeq !== session) return;
             this.stop();
             onEnded?.();
-            return;
+          };
+          track.addEventListener('ended', handleEnded, { once: true });
+          if (typeof track.removeEventListener === 'function') {
+            this.trackEndedCleanups.push(() => track.removeEventListener('ended', handleEnded));
           }
-          state.requestedCaptureFps = 30;
-          await this.attachVideo(this.video ?? videoEl);
-          if (session === this.sessionSeq) void this.applyCaptureFps();
-        });
+        }
+        if (videoTracks.some((track) => track.readyState === 'ended')) {
+          this.stop();
+          onEnded?.();
+          return;
+        }
+        state.requestedCaptureFps = 30;
+        await this.attachVideo(this.video ?? videoEl);
+        if (session === this.sessionSeq) void this.applyCaptureFps();
+      });
 
       const landmarkerPromise = this.initLandmarker(session);
       await Promise.all([cameraPromise, landmarkerPromise]);
