@@ -800,15 +800,15 @@ export class AudioLipSyncAnalyzer {
   private readonly audioResumeTimeoutMs: number;
   private readonly resumeRetryCooldownMs: number;
 
-  constructor(options: AudioLipSyncAnalyzerOptions = {}) {
-    this.audioContextCtor = options.audioContextCtor;
-    this.getUserMediaImpl = options.getUserMedia;
+  constructor(options?: AudioLipSyncAnalyzerOptions) {
+    this.audioContextCtor = options?.audioContextCtor;
+    this.getUserMediaImpl = options?.getUserMedia;
     this.audioResumeTimeoutMs = durationOr(
-      options.audioResumeTimeoutMs,
+      options?.audioResumeTimeoutMs,
       AUDIO_LIPSYNC_RESUME_TIMEOUT_MS
     );
     this.resumeRetryCooldownMs = durationOr(
-      options.resumeRetryCooldownMs,
+      options?.resumeRetryCooldownMs,
       AUDIO_LIPSYNC_RESUME_RETRY_COOLDOWN_MS
     );
   }
