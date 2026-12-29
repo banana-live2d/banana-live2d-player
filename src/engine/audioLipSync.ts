@@ -45,10 +45,14 @@ export interface LiveFormantCues {
   confidence: number;
 }
 
+/** NaN and infinities give 0, or `lo` where 0 is out of range. */
 function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
-  return Math.max(lo, Math.min(hi, v));
+  return Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : hi < 0 ? lo : 0));
 }
+
+/** About -32 dBFS: levels up to this can be room noise. */
+const FAINT_RMS = 0.025;
+const MIN_NOISE_RMS = 0.004;
 
 function percentile(values: Float32Array, p: number): number {
   if (values.length === 0) return 0;
@@ -118,23 +122,16 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
     rawZcr[f] = (crossings / count) * (sr * 0.5);
   }
 
-  // Adaptive noise floor and peak calibration (handles quiet / loud cloud voices
-  // as well as compact, tightly trimmed utterances with little or no silent padding).
-  const ABS_NOISE_FLOOR = 0.004;
-  // Above ~-32 dBFS, a sustained low-percentile frame is voiced speech rather than ambient noise.
-  const MAX_AMBIENT_NOISE_RMS = 0.025;
-  const p05 = percentile(rawRms, 0.05);
-  const p94 = percentile(rawRms, 0.94);
-
-  let noiseFloor = ABS_NOISE_FLOOR;
-  if (p94 <= MAX_AMBIENT_NOISE_RMS) {
-    noiseFloor = Math.max(ABS_NOISE_FLOOR, p05 * 1.45);
-  } else if (p05 <= MAX_AMBIENT_NOISE_RMS && p05 <= p94 * 0.25) {
-    // Low percentile sits within ambient-noise range and >=12 dB below speech peak.
-    noiseFloor = Math.max(ABS_NOISE_FLOOR, p05 * 1.45);
-  }
-  const peakCeil = Math.max(noiseFloor + 0.04, p94);
-  const dynSpan = Math.max(0.03, peakCeil - noiseFloor);
+  const quietRms = percentile(rawRms, 0.05);
+  // Not the maximum, so that one spike does not scale the whole clip down.
+  const loudRms = percentile(rawRms, 0.94);
+  // TTS clips are often cut so tightly that even their quietest frames are speech. The quiet level
+  // is room noise only if the whole clip is faint, or if it is faint and 12 dB below the voice.
+  const quietIsNoise =
+    loudRms <= FAINT_RMS || (quietRms <= FAINT_RMS && quietRms <= loudRms * 0.25);
+  const noiseFloor = quietIsNoise ? Math.max(MIN_NOISE_RMS, quietRms * 1.45) : MIN_NOISE_RMS;
+  // The lower limit keeps a nearly silent clip from being blown up to full mouth movement.
+  const dynSpan = Math.max(0.04, loudRms - noiseFloor);
 
   const energy = new Float32Array(frameCount);
   const sibilant = new Float32Array(frameCount);
@@ -218,28 +215,24 @@ export function analyzeAudioBuffer(buffer: AudioBuffer, hopMs = 10): AudioLipAna
 }
 
 /**
- * Returns true when pre-scanned audio contains sustained audible energy (excluding silence or a stray click).
- * Used to decide whether a zero-island analysis should fall back to a scaled viseme timeline
- * rather than locking the mouth closed.
+ * Whether a clip without speech islands still has sound worth moving the mouth for: at least 40 ms
+ * at `minEnergy` or more without a break, and 5% of the clip in total. Single clicks do not pass.
  */
 export function hasAudibleEnergy(analysis: AudioLipAnalysis, minEnergy = 0.045): boolean {
-  const n = analysis.energy.length;
-  if (n === 0) return false;
-  let activeFrames = 0;
+  const { energy, hopMs } = analysis;
+  const frames = energy.length;
+  if (frames === 0) return false;
+  const frameMs = Number.isFinite(hopMs) && hopMs > 0 ? hopMs : 10;
+  const neededRun = Math.min(frames, Math.max(1, Math.round(40 / frameMs)));
+  let loud = 0;
   let run = 0;
-  let maxRun = 0;
-  for (let i = 0; i < n; i++) {
-    if (analysis.energy[i] >= minEnergy) {
-      activeFrames++;
-      run++;
-      if (run > maxRun) maxRun = run;
-    } else {
-      run = 0;
-    }
+  let longestRun = 0;
+  for (const level of energy) {
+    run = level >= minEnergy ? run + 1 : 0;
+    if (run > 0) loud++;
+    if (run > longestRun) longestRun = run;
   }
-  const hopMs = Number.isFinite(analysis.hopMs) && analysis.hopMs > 0 ? analysis.hopMs : 10;
-  const minFrames = Math.min(n, Math.max(1, Math.round(40 / hopMs)));
-  return maxRun >= minFrames && activeFrames / n >= 0.05;
+  return longestRun >= neededRun && loud * 20 >= frames;
 }
 
 /** Linearly samples the pre-analysed envelope at a given millisecond (supports lookahead). */
@@ -660,35 +653,19 @@ export function extractLiveFormantCues(
   );
 }
 
-function isAudioContextRunning(ctx: AudioContext): boolean {
-  return ctx.state === 'running';
-}
-
-function safeResumeAudioContext(ctx: AudioContext): Promise<void> {
-  if (ctx.state === 'closed' || ctx.state === 'running') return Promise.resolve();
-  try {
-    return Promise.resolve(ctx.resume()).catch(() => undefined);
-  } catch {
-    return Promise.resolve();
-  }
-}
-
-function safeCloseAudioContext(ctx: AudioContext): void {
-  if (ctx.state === 'closed') return;
-  try {
-    void Promise.resolve(ctx.close()).catch(() => undefined);
-  } catch {
-    // ignore close errors on already-torn-down contexts
-  }
-}
-
+/** Longest time `start()` waits for a suspended AudioContext before it goes on without sound. */
 export const AUDIO_LIPSYNC_RESUME_TIMEOUT_MS = 1_500;
+/** Shortest time between two automatic attempts to resume a suspended AudioContext. */
 export const AUDIO_LIPSYNC_RESUME_RETRY_COOLDOWN_MS = 1_000;
 
 export interface AudioLipSyncAnalyzerOptions {
+  /** Used instead of the browser's AudioContext class. */
   audioContextCtor?: typeof AudioContext;
+  /** Used instead of `navigator.mediaDevices.getUserMedia`. */
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
+  /** Defaults to `AUDIO_LIPSYNC_RESUME_TIMEOUT_MS`. */
   audioResumeTimeoutMs?: number;
+  /** Defaults to `AUDIO_LIPSYNC_RESUME_RETRY_COOLDOWN_MS`. */
   resumeRetryCooldownMs?: number;
 }
 
@@ -762,6 +739,34 @@ const NOISE_FLOOR_START = 0.018;
 // Speech dips between syllables and breaths, so it never counts as noise; a steady hum does.
 const NOISE_MIN_WINDOW_SEC = 3;
 
+const GESTURE_EVENTS = ['pointerdown', 'touchend', 'keydown'] as const;
+
+// Only the state tells whether audio flows: resume() can resolve without starting the context.
+function audioFlows(ctx: AudioContext): boolean {
+  return ctx.state === 'running';
+}
+
+function canResume(ctx: AudioContext): boolean {
+  return ctx.state !== 'running' && ctx.state !== 'closed';
+}
+
+/** Runs `action` at once and drops its error, whether thrown now or rejected later. */
+async function quietly(action: () => unknown): Promise<void> {
+  try {
+    await action();
+  } catch {
+    // The caller judges by the state of the audio objects instead.
+  }
+}
+
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) void quietly(() => track.stop());
+}
+
+function durationOr(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 export class AudioLipSyncAnalyzer {
   private ctx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
@@ -784,6 +789,7 @@ export class AudioLipSyncAnalyzer {
   private noiseWindowMin = Infinity;
   private prevNoiseWindowMin = 0;
   private sessionSeq = 0;
+  /** Number of the newest resume attempt; older ones may still settle, or never do. */
   private resumeToken = 0;
   private resumeInFlight = false;
   private lastResumeAttemptMs = -Infinity;
@@ -797,101 +803,91 @@ export class AudioLipSyncAnalyzer {
   constructor(options?: AudioLipSyncAnalyzerOptions) {
     this.audioContextCtor = options?.audioContextCtor;
     this.getUserMediaImpl = options?.getUserMedia;
-    this.audioResumeTimeoutMs =
-      options?.audioResumeTimeoutMs !== undefined &&
-      Number.isFinite(options.audioResumeTimeoutMs) &&
-      options.audioResumeTimeoutMs >= 0
-        ? options.audioResumeTimeoutMs
-        : AUDIO_LIPSYNC_RESUME_TIMEOUT_MS;
-    this.resumeRetryCooldownMs =
-      options?.resumeRetryCooldownMs !== undefined &&
-      Number.isFinite(options.resumeRetryCooldownMs) &&
-      options.resumeRetryCooldownMs >= 0
-        ? options.resumeRetryCooldownMs
-        : AUDIO_LIPSYNC_RESUME_RETRY_COOLDOWN_MS;
+    this.audioResumeTimeoutMs = durationOr(
+      options?.audioResumeTimeoutMs,
+      AUDIO_LIPSYNC_RESUME_TIMEOUT_MS
+    );
+    this.resumeRetryCooldownMs = durationOr(
+      options?.resumeRetryCooldownMs,
+      AUDIO_LIPSYNC_RESUME_RETRY_COOLDOWN_MS
+    );
   }
 
-  private resolveAudioContextCtor(): typeof AudioContext | null {
+  private resolveAudioContextCtor(): typeof AudioContext | undefined {
     if (this.audioContextCtor) return this.audioContextCtor;
-    const host = (typeof window !== 'undefined' ? window : globalThis) as unknown as {
+    const scope = (typeof window === 'undefined' ? globalThis : window) as {
       AudioContext?: typeof AudioContext;
       webkitAudioContext?: typeof AudioContext;
     };
-    return host.AudioContext ?? host.webkitAudioContext ?? null;
+    return scope.AudioContext ?? scope.webkitAudioContext;
   }
 
+  /** Calls `resume()` before it returns, so a user gesture still counts. Never rejects. */
   private triggerContextResume(ctx: AudioContext): Promise<void> {
-    const token = ++this.resumeToken;
+    if (!canResume(ctx)) return Promise.resolve();
+    const attempt = ++this.resumeToken;
     this.resumeInFlight = true;
     this.lastResumeAttemptMs = performance.now();
-    return safeResumeAudioContext(ctx).finally(() => {
-      if (this.ctx === ctx && this.resumeToken === token) {
-        this.resumeInFlight = false;
-      }
-      if (this.ctx === ctx && isAudioContextRunning(ctx)) {
-        this.detachGestureUnlock();
-      }
+    return quietly(() => ctx.resume()).then(() => {
+      if (attempt === this.resumeToken) this.resumeInFlight = false;
+      if (ctx === this.ctx && audioFlows(ctx)) this.detachGestureUnlock();
     });
   }
 
   private detachGestureUnlock(): void {
-    if (this.removeGestureUnlock) {
-      this.removeGestureUnlock();
-      this.removeGestureUnlock = null;
-    }
+    this.removeGestureUnlock?.();
   }
 
-  private attachGestureUnlock(ctx: AudioContext, seq: number): void {
-    if (this.removeGestureUnlock || seq !== this.sessionSeq || this.ctx !== ctx) return;
-    if (ctx.state === 'closed' || isAudioContextRunning(ctx)) return;
-    const host = typeof window !== 'undefined' ? window : null;
+  /** Lets the next user gestures resume `ctx`; they are heard until audio flows. */
+  private attachGestureUnlock(ctx: AudioContext, session: number): void {
+    const waiting = (): boolean =>
+      session === this.sessionSeq && ctx === this.ctx && canResume(ctx);
+    if (this.removeGestureUnlock || !waiting()) return;
+    if (typeof window === 'undefined') return;
+    const page = window;
     if (
-      !host ||
-      typeof host.addEventListener !== 'function' ||
-      typeof host.removeEventListener !== 'function'
+      typeof page.addEventListener !== 'function' ||
+      typeof page.removeEventListener !== 'function'
     ) {
       return;
     }
-    const events: Array<keyof WindowEventMap> = ['pointerdown', 'touchend', 'keydown'];
-    const onGesture = (event?: Event) => {
-      if (event?.type === 'keydown' && (event as KeyboardEvent).repeat) return;
-      if (
-        seq !== this.sessionSeq ||
-        this.ctx !== ctx ||
-        ctx.state === 'closed' ||
-        isAudioContextRunning(ctx)
-      ) {
-        this.detachGestureUnlock();
-        return;
+
+    const remove = (): void => {
+      for (const type of GESTURE_EVENTS) {
+        page.removeEventListener(type, onGesture, { capture: true });
       }
-      void this.triggerContextResume(ctx);
+      if (this.removeGestureUnlock === remove) this.removeGestureUnlock = null;
     };
-    for (const event of events) {
-      host.addEventListener(event, onGesture, { capture: true, passive: true });
+    const onGesture = (ev: Event): void => {
+      // A held key repeats, and browsers do not take the repeats for a gesture.
+      if ((ev as KeyboardEvent).repeat) return;
+      if (waiting()) void this.triggerContextResume(ctx);
+      else remove();
+    };
+    // Capture, because pages often stop these events on their way up.
+    for (const type of GESTURE_EVENTS) {
+      page.addEventListener(type, onGesture, { capture: true, passive: true });
     }
-    this.removeGestureUnlock = () => {
-      for (const event of events) {
-        host.removeEventListener(event, onGesture, { capture: true });
-      }
-    };
+    this.removeGestureUnlock = remove;
   }
 
-  private waitForResume(promise: Promise<void>, seq: number): Promise<void> {
-    if (seq !== this.sessionSeq) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        globalThis.clearTimeout(timer);
-        if (this.cancelResumeWait === finish) {
-          this.cancelResumeWait = null;
-        }
+  /**
+   * Tries to resume once more and waits for the outcome, for `earlier` (the attempt made before the
+   * microphone request) to get audio flowing, for the timeout or for `stop()`.
+   */
+  private waitForResume(ctx: AudioContext, earlier: Promise<void>): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        clearTimeout(timer);
+        if (this.cancelResumeWait === finish) this.cancelResumeWait = null;
         resolve();
       };
-      const timer = globalThis.setTimeout(finish, this.audioResumeTimeoutMs);
+      const timer = setTimeout(finish, this.audioResumeTimeoutMs);
       this.cancelResumeWait = finish;
-      void promise.finally(finish);
+      void this.triggerContextResume(ctx).then(finish);
+      void earlier.then(() => {
+        if (audioFlows(ctx)) finish();
+      });
     });
   }
 
@@ -899,37 +895,25 @@ export class AudioLipSyncAnalyzer {
     this.stop();
     const seq = ++this.sessionSeq;
 
-    const requestUserMedia =
+    const devices = typeof navigator === 'undefined' ? undefined : navigator.mediaDevices;
+    const requestMicrophone =
       this.getUserMediaImpl ??
-      (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia
-        ? (constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints)
+      (typeof devices?.getUserMedia === 'function'
+        ? (constraints: MediaStreamConstraints) => devices.getUserMedia(constraints)
         : null);
-    if (!requestUserMedia) {
-      throw new Error('Microphone access is unavailable.');
-    }
+    if (!requestMicrophone) throw new Error('Microphone access is unavailable.');
+    const ContextClass = this.resolveAudioContextCtor();
+    if (!ContextClass) throw new Error('AudioContext is unavailable.');
 
-    const Ctor = this.resolveAudioContextCtor();
-    if (!Ctor) {
-      throw new Error('AudioContext is unavailable.');
-    }
-
-    // Create and pre-unlock the AudioContext synchronously inside the user-gesture
-    // stack before awaiting getUserMedia() so Safari/iOS does not leave it suspended.
-    const ctx = new Ctor();
+    // Before the first await: Safari only starts audio while the user's gesture is being handled.
+    const ctx = new ContextClass();
     this.ctx = ctx;
-
-    let initialResumeSettled = false;
-    let initialResumePromise: Promise<void> | null = null;
-    if (ctx.state !== 'running') {
-      initialResumePromise = this.triggerContextResume(ctx).finally(() => {
-        initialResumeSettled = true;
-      });
-    }
+    const earlyResume = this.triggerContextResume(ctx);
 
     try {
-      const stream = await requestUserMedia({ audio: true, video: false });
+      const stream = await requestMicrophone({ audio: true, video: false });
       if (seq !== this.sessionSeq) {
-        stream.getTracks().forEach((t) => t.stop());
+        stopTracks(stream);
         return;
       }
       this.stream = stream;
@@ -950,8 +934,8 @@ export class AudioLipSyncAnalyzer {
         onEnded?.();
         return;
       }
-      const src = ctx.createMediaStreamSource(this.stream);
-      this.sourceNode = src;
+      const source = ctx.createMediaStreamSource(stream);
+      this.sourceNode = source;
       this.analyser = ctx.createAnalyser();
       // 1024 samples (~21.3ms at 48kHz) spans 2+ full fundamental voice cycles, eliminating
       // sub-cycle RMS beat aliasing that caused rapid mouth jitter on low-pitched voices.
@@ -960,7 +944,6 @@ export class AudioLipSyncAnalyzer {
       if ('smoothingTimeConstant' in this.analyser) {
         this.analyser.smoothingTimeConstant = 0;
       }
-      src.connect(this.analyser);
       const sampleCount = this.analyser.fftSize || this.analyser.frequencyBinCount || 1024;
       this.data = new Uint8Array(new ArrayBuffer(sampleCount));
       const binCount = this.analyser.frequencyBinCount || Math.floor(sampleCount / 2);
@@ -976,30 +959,12 @@ export class AudioLipSyncAnalyzer {
           )
         : null;
 
-      if (ctx.state !== 'closed' && !isAudioContextRunning(ctx)) {
-        // Retry once after getUserMedia() granted microphone capture (even if the
-        // pre-permission resume parked outside a user gesture, e.g. Desktop Pet IPC),
-        // waiting within one bounded timeout window.
-        const postGumResume = this.triggerContextResume(ctx);
-        const resumeReady =
-          initialResumePromise && !initialResumeSettled
-            ? new Promise<void>((resolve) => {
-                void initialResumePromise.finally(() => {
-                  if (isAudioContextRunning(ctx)) resolve();
-                });
-                void postGumResume.finally(resolve);
-              })
-            : postGumResume;
-        await this.waitForResume(resumeReady, seq);
-        if (seq !== this.sessionSeq) return;
-        if (!isAudioContextRunning(ctx)) {
-          this.attachGestureUnlock(ctx, seq);
-        }
-      }
+      source.connect(this.analyser);
+
+      if (canResume(ctx)) await this.waitForResume(ctx, earlyResume);
+      this.attachGestureUnlock(ctx, seq);
     } catch (err) {
-      if (seq === this.sessionSeq) {
-        this.stop();
-      }
+      if (seq === this.sessionSeq) this.stop();
       throw err;
     }
   }
@@ -1009,40 +974,23 @@ export class AudioLipSyncAnalyzer {
   }
 
   public stop(): void {
-    this.sessionSeq++;
-    this.resumeToken++;
+    this.sessionSeq += 1;
     this.detachGestureUnlock();
-    if (this.cancelResumeWait) {
-      this.cancelResumeWait();
-      this.cancelResumeWait = null;
-    }
+    this.cancelResumeWait?.();
+    this.resumeToken += 1;
     this.resumeInFlight = false;
     this.lastResumeAttemptMs = -Infinity;
-    if (this.sourceNode) {
-      try {
-        this.sourceNode.disconnect();
-      } catch {
-        // Ignore disconnect errors on already-torn-down nodes
-      }
-      this.sourceNode = null;
-    }
-    if (this.analyser) {
-      try {
-        this.analyser.disconnect();
-      } catch {
-        // Ignore disconnect errors on already-torn-down nodes
-      }
-      this.analyser = null;
-    }
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-    }
-    if (this.ctx) {
-      const ctx = this.ctx;
-      this.ctx = null;
-      safeCloseAudioContext(ctx);
-    }
+
+    const { ctx, sourceNode, analyser, stream } = this;
+    this.ctx = null;
+    this.sourceNode = null;
+    this.analyser = null;
+    this.stream = null;
+    if (sourceNode) void quietly(() => sourceNode.disconnect());
+    if (analyser) void quietly(() => analyser.disconnect());
+    if (stream) stopTracks(stream);
+    if (ctx && ctx.state !== 'closed') void quietly(() => ctx.close());
+
     this.data = null;
     this.freqDb = null;
     this.freqMag = null;
@@ -1087,24 +1035,29 @@ export class AudioLipSyncAnalyzer {
       options.dtSec > 0
         ? clamp(options.dtSec, 1 / 300, 0.1)
         : 1 / 30;
-    if (this.ctx && this.ctx.state !== 'running') {
-      if (this.ctx.state !== 'closed') {
-        this.attachGestureUnlock(this.ctx, this.sessionSeq);
-        const now = performance.now();
-        if (!this.resumeInFlight && now - this.lastResumeAttemptMs >= this.resumeRetryCooldownMs) {
-          void this.triggerContextResume(this.ctx);
+    const ctx = this.ctx;
+    if (ctx && !audioFlows(ctx)) {
+      if (canResume(ctx)) {
+        if (!this.removeGestureUnlock) this.attachGestureUnlock(ctx, this.sessionSeq);
+        if (
+          !this.resumeInFlight &&
+          performance.now() - this.lastResumeAttemptMs >= this.resumeRetryCooldownMs
+        ) {
+          void this.triggerContextResume(ctx);
         }
       } else {
         this.detachGestureUnlock();
       }
-      const decay = Math.exp(-dt / 0.06);
-      this.envVol *= decay;
-      this.smoothVol *= decay;
-      this.smoothForm *= decay;
-      this.smoothFunnel *= decay;
-      this.smoothPucker *= decay;
+
+      // The analyser would repeat its last window, so ease the mouth shut instead of reading it.
+      const keep = Math.exp(-dt / 0.06);
       this.holdTimer = 0;
-      if (this.smoothVol < 1e-3) {
+      this.envVol *= keep;
+      this.smoothVol *= keep;
+      this.smoothForm *= keep;
+      this.smoothFunnel *= keep;
+      this.smoothPucker *= keep;
+      if (this.smoothVol < 0.001) {
         this.envVol = 0;
         this.smoothVol = 0;
         this.smoothForm = 0;
@@ -1112,22 +1065,20 @@ export class AudioLipSyncAnalyzer {
         this.smoothPucker = 0;
         return writeAudioLipSyncFrame(out, 0, 0, 0, 0, 0);
       }
-      const act = clamp((this.smoothVol - 0.06) / 0.24, 0, 1);
+      const fade = clamp((this.smoothVol - 0.06) / 0.24, 0, 1);
       return writeAudioLipSyncFrame(
         out,
         this.smoothVol,
-        this.smoothForm * act,
-        this.smoothFunnel * act,
-        this.smoothPucker * act,
-        act
+        this.smoothForm * fade,
+        this.smoothFunnel * fade,
+        this.smoothPucker * fade,
+        fade
       );
     }
-    if (this.ctx && isAudioContextRunning(this.ctx)) {
-      this.resumeInFlight = false;
-    }
-    if (this.removeGestureUnlock) {
-      this.detachGestureUnlock();
-    }
+    // A resume() that never settled must not block a retry after a later interruption.
+    this.resumeInFlight = false;
+    this.detachGestureUnlock();
+
     this.analyser.getByteTimeDomainData(this.data);
     const len = this.data.length;
     if (len === 0) {

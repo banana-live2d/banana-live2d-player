@@ -181,90 +181,22 @@ test('studio default mode (petMode=false) preserves original linear blink and ga
   assert.ok(studio.gazeY < -0.6, `expected original Studio raw downward gaze, got ${studio.gazeY}`);
 });
 
-test('computeEyeAndGazeParams maps right/left gaze consistently with mirror mode in studio and pet modes', async () => {
+test.each([
+  { petMode: false, mirror: true },
+  { petMode: false, mirror: false },
+  { petMode: true, mirror: true },
+  { petMode: true, mirror: false },
+])('pupils follow the user in the mirror, and the other way without it (%o)', async (mode) => {
   const { computeEyeAndGazeParams } = await import('../src/engine/petFaceCompensation.ts');
+  // Looking to one's own right turns the right eye outward and the left eye inward.
+  const eyesOpen = { blinkL: 0, blinkR: 0, wideL: 0, wideR: 0, eyeSensitivity: 1 };
+  const pupils = ({ right = 0, left = 0 }) => {
+    const look = { lookOutR: right, lookInL: right, lookOutL: left, lookInR: left };
+    return computeEyeAndGazeParams({ ...eyesOpen, ...look, lookUp: 0, lookDown: 0, ...mode }).gazeX;
+  };
 
-  for (const petMode of [false, true]) {
-    // User looks toward their anatomical right (screen right): lookOutR & lookInL activate
-    const mirroredRight = computeEyeAndGazeParams({
-      blinkL: 0,
-      blinkR: 0,
-      wideL: 0,
-      wideR: 0,
-      lookOutL: 0,
-      lookInL: 0.6,
-      lookOutR: 0.6,
-      lookInR: 0,
-      lookUp: 0,
-      lookDown: 0,
-      eyeSensitivity: 1,
-      mirror: true,
-      petMode,
-    });
-    assert.ok(
-      mirroredRight.gazeX > 0.5,
-      `petMode=${petMode} mirror=true right gaze should move screen-right (>0), got ${mirroredRight.gazeX}`
-    );
-
-    const directRight = computeEyeAndGazeParams({
-      blinkL: 0,
-      blinkR: 0,
-      wideL: 0,
-      wideR: 0,
-      lookOutL: 0,
-      lookInL: 0.6,
-      lookOutR: 0.6,
-      lookInR: 0,
-      lookUp: 0,
-      lookDown: 0,
-      eyeSensitivity: 1,
-      mirror: false,
-      petMode,
-    });
-    assert.ok(
-      directRight.gazeX < -0.5,
-      `petMode=${petMode} mirror=false right gaze should move screen-left (<0), got ${directRight.gazeX}`
-    );
-
-    // User looks toward their anatomical left (screen left): lookOutL & lookInR activate
-    const mirroredLeft = computeEyeAndGazeParams({
-      blinkL: 0,
-      blinkR: 0,
-      wideL: 0,
-      wideR: 0,
-      lookOutL: 0.6,
-      lookInL: 0,
-      lookOutR: 0,
-      lookInR: 0.6,
-      lookUp: 0,
-      lookDown: 0,
-      eyeSensitivity: 1,
-      mirror: true,
-      petMode,
-    });
-    assert.ok(
-      mirroredLeft.gazeX < -0.5,
-      `petMode=${petMode} mirror=true left gaze should move screen-left (<0), got ${mirroredLeft.gazeX}`
-    );
-
-    const directLeft = computeEyeAndGazeParams({
-      blinkL: 0,
-      blinkR: 0,
-      wideL: 0,
-      wideR: 0,
-      lookOutL: 0.6,
-      lookInL: 0,
-      lookOutR: 0,
-      lookInR: 0.6,
-      lookUp: 0,
-      lookDown: 0,
-      eyeSensitivity: 1,
-      mirror: false,
-      petMode,
-    });
-    assert.ok(
-      directLeft.gazeX > 0.5,
-      `petMode=${petMode} mirror=false left gaze should move screen-right (>0), got ${directLeft.gazeX}`
-    );
-  }
+  const towardScreenRight = mode.mirror ? 1 : -1;
+  assert.ok(pupils({ right: 0.6 }) * towardScreenRight > 0.5);
+  assert.ok(pupils({ left: 0.6 }) * towardScreenRight < -0.5);
+  assert.equal(Math.abs(pupils({})), 0);
 });

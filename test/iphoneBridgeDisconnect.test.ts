@@ -1,188 +1,235 @@
-import assert from 'node:assert/strict';
-import { test } from 'vitest';
-import { IPhoneVtsTracker, createDefaultTrackingConfig } from '../src/tracking.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  IPhoneVtsTracker,
+  createDefaultTrackingConfig,
+  type IPhoneStreamCallbacks,
+} from '../src/tracking.ts';
+import { facePacket, phoneStatus, plugInBridge } from './helpers/fakeBridge.ts';
 
-class MockEventSource {
-  static instances: MockEventSource[] = [];
-  public readyState = 1;
-  private listeners = new Map<string, Array<(ev: unknown) => void>>();
+const config = createDefaultTrackingConfig({ mirror: true });
+const IP = '10.0.0.7';
 
-  constructor(public readonly url: string) {
-    MockEventSource.instances.push(this);
-  }
-
-  addEventListener(type: string, fn: (ev: unknown) => void): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(fn);
-    this.listeners.set(type, list);
-  }
-
-  emit(type: string, data?: unknown): void {
-    const ev =
-      data === undefined ? {} : { data: typeof data === 'string' ? data : JSON.stringify(data) };
-    for (const fn of this.listeners.get(type) ?? []) {
-      fn(ev);
-    }
-  }
-
-  close(): void {
-    this.readyState = 2;
-  }
+function subscribeTracker(callbacks: IPhoneStreamCallbacks = {}) {
+  const bridge = plugInBridge();
+  const tracker = new IPhoneVtsTracker();
+  tracker.subscribe(callbacks);
+  return { bridge, tracker, connected: () => tracker.getStatus().connected };
 }
 
-function makeStatus(connected: boolean, receiving = connected) {
-  return {
-    connected,
-    receiving,
-    iphoneIp: '192.168.1.50',
-    iphonePort: 21412,
-    listenPort: 11125,
-    pps: receiving ? 60 : 0,
-    pcIps: ['192.168.1.10'],
-    lastError: null,
-  };
-}
+afterEach(() => vi.unstubAllGlobals());
 
-function makePacket(hotkey = -1) {
-  return {
-    timestamp: Date.now(),
-    hotkey,
-    faceFound: true,
-    rotation: { x: 10, y: 5, z: 0 },
-    position: { x: 0, y: 0, z: -2 },
-    eyeLeft: { x: 0, y: 0, z: 0 },
-    eyeRight: { x: 0, y: 0, z: 0 },
-    blendShapes: { jawOpen: 0.4 },
-  };
-}
+describe('iPhone event stream', () => {
+  it('takes face packets and hotkeys only while the phone is connected', () => {
+    const onHotkey = vi.fn();
+    const { bridge, tracker } = subscribeTracker({ onHotkey });
+    const press = () => bridge.stream.send('tracking', facePacket({ hotkey: 3 }));
 
-async function withMockBrowser(
-  fetchImpl: typeof fetch,
-  fn: () => Promise<void> | void
-): Promise<void> {
-  const prevWindow = globalThis.window;
-  const prevEventSource = globalThis.EventSource;
-  const prevFetch = globalThis.fetch;
-  MockEventSource.instances = [];
-  Object.defineProperty(globalThis, 'window', { value: {}, configurable: true, writable: true });
-  Object.defineProperty(globalThis, 'EventSource', {
-    value: MockEventSource,
-    configurable: true,
-    writable: true,
+    press();
+    expect(onHotkey).not.toHaveBeenCalled();
+    expect(tracker.getStatus()).toMatchObject({ connected: false, receiving: false });
+    expect(tracker.step(config).params).toBeNull();
+
+    bridge.stream.send('status', phoneStatus(true));
+    press();
+    expect(onHotkey.mock.calls).toEqual([[3]]);
+    expect(tracker.step(config).params!.ParamAngleX).not.toBe(0);
   });
-  Object.defineProperty(globalThis, 'fetch', {
-    value: fetchImpl,
-    configurable: true,
-    writable: true,
-  });
-  try {
-    await fn();
-  } finally {
-    if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
-    else
-      Object.defineProperty(globalThis, 'window', {
-        value: prevWindow,
-        configurable: true,
-        writable: true,
-      });
-    if (prevEventSource === undefined) delete (globalThis as Record<string, unknown>).EventSource;
-    else
-      Object.defineProperty(globalThis, 'EventSource', {
-        value: prevEventSource,
-        configurable: true,
-        writable: true,
-      });
-    if (prevFetch === undefined) delete (globalThis as Record<string, unknown>).fetch;
-    else
-      Object.defineProperty(globalThis, 'fetch', {
-        value: prevFetch,
-        configurable: true,
-        writable: true,
-      });
-  }
-}
 
-test('IPhoneVtsTracker ignores stray tracking packets and hotkeys while disconnected', async () => {
-  await withMockBrowser(
-    () =>
-      Promise.resolve(
-        new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
-      ),
-    () => {
-      const tracker = new IPhoneVtsTracker();
-      const hotkeys: number[] = [];
-      tracker.subscribe({ onHotkey: (h) => hotkeys.push(h) });
-      const es = MockEventSource.instances[0];
-      es.emit('tracking', makePacket(2));
-      assert.deepEqual(hotkeys, []);
-      assert.equal(tracker.getStatus().connected, false);
-      assert.equal(tracker.step(createDefaultTrackingConfig()).params, null);
-    }
-  );
+  it('reports a lost stream once and drops the last face', () => {
+    const onStatus = vi.fn();
+    const { bridge, tracker } = subscribeTracker({ onStatus });
+    bridge.stream.send('status', phoneStatus(true));
+    bridge.stream.send('tracking', facePacket());
+    for (let attempt = 0; attempt < 3; attempt++) bridge.stream.breakOff('retries');
+
+    expect(onStatus.mock.calls.map(([status]) => status.connected)).toEqual([true, false]);
+    expect(tracker.isReceiving()).toBe(false);
+    expect(tracker.step(config)).toMatchObject({ params: null, telemetry: { active: false } });
+  });
+
+  it('asks for the status once when a broken stream is back', async () => {
+    const onStatus = vi.fn();
+    const { bridge, connected } = subscribeTracker({ onStatus });
+    bridge.stream.comeBack();
+    expect(bridge.to('status')).toHaveLength(0);
+
+    bridge.stream.breakOff('retries');
+    bridge.stream.comeBack();
+    bridge.stream.comeBack();
+    expect(bridge.to('status')).toHaveLength(1);
+    bridge.to('status')[0].answer(phoneStatus(true));
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(1));
+    expect(connected()).toBe(true);
+  });
+
+  it('refuses older reports while the browser reconnects to the same bridge', () => {
+    const { bridge, connected } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(false, 40));
+    bridge.stream.breakOff('retries');
+    bridge.stream.send('status', phoneStatus(true, 39));
+    expect(connected()).toBe(false);
+    bridge.stream.send('status', phoneStatus(true, 41));
+    expect(connected()).toBe(true);
+  });
+
+  it('accepts a restarted bridge, which counts from 1 again, after the stream was given up', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(true, 40));
+    expect(tracker.isBridgeAvailable()).toBe(true);
+    bridge.stream.breakOff('gives up');
+    expect(tracker.isBridgeAvailable()).toBe(false);
+
+    const connecting = tracker.connectPhone(IP);
+    bridge.to('connect')[0].answer({ ok: true, status: phoneStatus(true, 1) });
+    await connecting;
+    expect(connected()).toBe(true);
+    expect(bridge.streams).toHaveLength(2);
+    bridge.stream.send('status', phoneStatus(false, 2));
+    expect(connected()).toBe(false);
+  });
+
+  it('is offline after unsubscribe() and starts afresh with the next subscribe()', () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    const [old] = bridge.streams;
+    old.send('status', phoneStatus(true, 40));
+    old.send('tracking', facePacket());
+    tracker.unsubscribe();
+    expect(old.readyState).toBe(2);
+    expect(connected()).toBe(false);
+    expect(tracker.step(config).telemetry.active).toBe(false);
+
+    tracker.subscribe({});
+    old.send('status', phoneStatus(true, 41));
+    expect(connected()).toBe(false);
+    bridge.stream.send('status', phoneStatus(true, 1));
+    expect(connected()).toBe(true);
+  });
 });
 
-test('IPhoneVtsTracker transitions to disconnected on EventSource error without spamming callbacks', async () => {
-  await withMockBrowser(
-    () =>
-      Promise.resolve(
-        new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
-      ),
-    () => {
-      const tracker = new IPhoneVtsTracker();
-      const statuses: boolean[] = [];
-      tracker.subscribe({ onStatus: (st) => statuses.push(st.connected) });
-      const es = MockEventSource.instances[0];
-      es.emit('status', makeStatus(true, true));
-      es.emit('error');
-      es.emit('error');
-      assert.deepEqual(statuses, [true, false]);
-      assert.equal(tracker.getStatus().connected, false);
-    }
-  );
+describe('iPhone connect, disconnect and probe requests that overlap', () => {
+  it('goes offline at once on disconnect and stays so for reports sent before it', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(true, 5));
+    bridge.stream.send('tracking', facePacket());
+    expect(tracker.isReceiving()).toBe(true);
+
+    const disconnecting = tracker.disconnectPhone();
+    expect(connected()).toBe(false);
+    bridge.stream.send('status', phoneStatus(true, 6));
+    expect(connected()).toBe(false);
+    const probing = tracker.probeBridge();
+    bridge.to('status')[0].answer(phoneStatus(true, 7));
+    expect(await probing).toMatchObject({ connected: false });
+
+    bridge.to('disconnect')[0].answer({ ok: true, status: phoneStatus(false, 9) });
+    expect(await disconnecting).toMatchObject({ connected: false });
+    bridge.stream.send('status', phoneStatus(true, 8));
+    expect(connected()).toBe(false);
+
+    // Connected again, but the face from before the disconnect does not come back.
+    bridge.stream.send('status', phoneStatus(true, 10));
+    expect(connected()).toBe(true);
+    expect(tracker.step(config).params).toBeNull();
+  });
+
+  it('forgets the last face even when the bridge does not answer the disconnect', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(true));
+    bridge.stream.send('tracking', facePacket());
+    const disconnecting = tracker.disconnectPhone();
+    bridge.to('disconnect')[0].fail();
+    expect(await disconnecting).toMatchObject({ connected: false });
+    expect(tracker.isBridgeAvailable()).toBe(false);
+
+    bridge.stream.send('status', phoneStatus(true));
+    expect(connected()).toBe(true);
+    expect(tracker.step(config).params).toBeNull();
+  });
+
+  it('keeps a new connection when the answer to an earlier disconnect is late', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(true));
+    const disconnecting = tracker.disconnectPhone();
+    bridge.stream.close();
+    const connecting = tracker.connectPhone(` ${IP} `, 5000);
+    expect(bridge.to('connect')[0].body).toEqual({ ip: IP, port: 5000 });
+    bridge.to('connect')[0].answer({ ok: true, status: phoneStatus(true) });
+    expect(await connecting).toMatchObject({ connected: true });
+    // The stream was closed, so connecting opened another one.
+    expect(bridge.streams).toHaveLength(2);
+
+    bridge.to('disconnect')[0].answer({ ok: true, status: phoneStatus(false) });
+    await disconnecting;
+    expect(connected()).toBe(true);
+  });
+
+  it.each([
+    ['a web page', (r: ReturnType<typeof plugInBridge>) => r.to('connect')[0].answerText('<html>')],
+    [
+      'an error',
+      (r: ReturnType<typeof plugInBridge>) => r.to('connect')[0].answer({ ok: false }, 500),
+    ],
+    [
+      'an old status',
+      (r: ReturnType<typeof plugInBridge>) =>
+        r.to('connect')[0].answer({ ok: true, status: phoneStatus(false) }),
+    ],
+  ])('lets the newer of two connects win when the older gets %s', async (_name, answerOlder) => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    const older = tracker.connectPhone(IP);
+    const newer = tracker.connectPhone(IP);
+    bridge.to('connect')[1].answer({ ok: true, status: phoneStatus(true) });
+    await newer;
+    answerOlder(bridge);
+    await expect(older).resolves.toMatchObject({ connected: true });
+    expect(connected()).toBe(true);
+  });
+
+  it('rejects a connect that fails with nothing newer under way', async () => {
+    const { bridge, tracker } = subscribeTracker();
+    const withoutBridge = tracker.connectPhone(IP);
+    bridge.to('connect')[0].answerText('<html>');
+    await expect(withoutBridge).rejects.toThrow('BRIDGE_UNAVAILABLE');
+    const refused = tracker.connectPhone(IP);
+    bridge.to('connect')[1].answer({ ok: false, error: 'port in use' }, 500);
+    await expect(refused).rejects.toThrow('port in use');
+  });
+
+  it('does not call the bridge gone because a probe from before the connect failed', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    const probing = tracker.probeBridge();
+    const connecting = tracker.connectPhone(IP);
+    bridge.to('connect')[0].answer({ ok: true, status: phoneStatus(true) });
+    await connecting;
+    bridge.to('status')[0].fail();
+    expect(await probing).toBeNull();
+    expect(tracker.isBridgeAvailable()).toBe(true);
+    expect(connected()).toBe(true);
+  });
+
+  it('stays offline when a connect is answered after unsubscribe()', async () => {
+    const { bridge, tracker, connected } = subscribeTracker();
+    const connecting = tracker.connectPhone(IP);
+    tracker.unsubscribe();
+    bridge.to('connect')[0].answer({ ok: true, status: phoneStatus(true, 3) });
+    expect(await connecting).toMatchObject({ connected: false });
+    expect(connected()).toBe(false);
+    expect(bridge.streams).toHaveLength(1);
+  });
 });
 
-test('IPhoneVtsTracker disconnectPhone resets state offline, ignores stale status, and reconnects cleanly', async () => {
-  let resolveDisconnect: ((res: Response) => void) | null = null;
-  await withMockBrowser(
-    (url) => {
-      if (String(url).includes('/disconnect')) {
-        return new Promise<Response>((resolve) => {
-          resolveDisconnect = resolve;
-        });
-      }
-      return Promise.resolve(
-        new Response(JSON.stringify({ ok: true, status: makeStatus(true, false) }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      );
-    },
-    async () => {
-      const tracker = new IPhoneVtsTracker();
-      tracker.subscribe({});
-      const es1 = MockEventSource.instances[0];
-      es1.emit('status', makeStatus(true, true));
+describe('iPhone face values', () => {
+  it('keeps telemetry in range and parameters finite for damaged packets and settings', () => {
+    const { bridge, tracker } = subscribeTracker();
+    bridge.stream.send('status', phoneStatus(true));
+    // JSON has no NaN, but 1e999 reads as Infinity.
+    const packet = facePacket({ blendShapes: { eyeBlinkLeft: 3, eyeBlinkRight: 'huge' } });
+    bridge.stream.sendText('tracking', JSON.stringify(packet).replace('"huge"', '1e999'));
 
-      const disconnectPromise = tracker.disconnectPhone();
-      // Stale connected SSE status during in-flight disconnect must be ignored
-      es1.emit('status', makeStatus(true, true));
-      assert.equal(tracker.getStatus().connected, false);
-
-      // Simulate closed EventSource before fast reconnect
-      es1.readyState = 2;
-      const connectedStatus = await tracker.connectPhone('192.168.1.50', 21412);
-      assert.equal(connectedStatus.connected, true);
-      assert.equal(MockEventSource.instances.length, 2);
-
-      // Late disconnect response must not overwrite newer connectPhone() status
-      resolveDisconnect?.(
-        new Response(JSON.stringify({ ok: true, status: makeStatus(false, false) }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      );
-      await disconnectPromise;
-      assert.equal(tracker.getStatus().connected, true);
-    }
-  );
+    const { params, telemetry } = tracker.step({ ...config, smoothing: NaN });
+    // The phone names the eyes as seen in the picture; telemetry names the user's own.
+    expect(telemetry).toMatchObject({ faceDetected: true, eyeBlinkL: 0, eyeBlinkR: 1 });
+    expect(params!.ParamAngleX).not.toBe(0);
+    expect(Object.values(params!).filter((value) => !Number.isFinite(value))).toEqual([]);
+  });
 });

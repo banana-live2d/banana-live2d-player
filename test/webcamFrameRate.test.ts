@@ -8,18 +8,7 @@ import {
   shouldPaceWebcamFrame,
   type FaceTrackingConfig,
 } from '../src/sdk/tracking.ts';
-
-function createIdentityMatrix() {
-  return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -40, 1]);
-}
-
-function createDetectionResult() {
-  return {
-    faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
-    faceBlendshapes: [{ categories: [] }],
-    facialTransformationMatrixes: [{ rows: 4, columns: 4, data: createIdentityMatrix() }],
-  };
-}
+import { faceResult } from './helpers/fakeWebcam.ts';
 
 function countPassedFrames(refreshHz: number, limitFps: number, seconds = 2): number {
   const perFrameMs = 1000 / refreshHz;
@@ -151,7 +140,7 @@ describe('webcam frame rate pacing and rVFC deduplication', () => {
       landmarker: {
         detectForVideo() {
           detectCalls += 1;
-          return createDetectionResult();
+          return faceResult();
         },
       },
     });
@@ -198,7 +187,7 @@ describe('webcam frame rate pacing and rVFC deduplication', () => {
       landmarker: {
         detectForVideo() {
           detectCalls += 1;
-          return createDetectionResult();
+          return faceResult();
         },
       },
     });
@@ -221,7 +210,7 @@ describe('webcam frame rate pacing and rVFC deduplication', () => {
       landmarker: {
         detectForVideo() {
           detectCalls += 1;
-          return createDetectionResult();
+          return faceResult();
         },
       },
     });
@@ -259,7 +248,7 @@ describe('webcam frame rate pacing and rVFC deduplication', () => {
       landmarker: {
         detectForVideo() {
           detectCalls += 1;
-          return createDetectionResult();
+          return faceResult();
         },
       },
     });

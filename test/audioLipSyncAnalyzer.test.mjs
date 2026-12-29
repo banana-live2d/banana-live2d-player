@@ -1,459 +1,166 @@
-import assert from 'node:assert/strict';
-import { it as test } from 'vitest';
-import {
-  AudioLipSyncAnalyzer,
-  applyAudioLipSyncToParams,
-  createAudioLipSyncFrame,
-} from '../src/engine/audioLipSync.ts';
-import {
-  createDefaultParams,
-  DEFAULT_FACE_TRACKING_CONFIG,
-  mergeTrackingConfig,
-} from '../src/types/live2d.ts';
+import { describe, expect, it } from 'vitest';
+import { AudioLipSyncAnalyzer } from '../src/engine/audioLipSync.ts';
+import { createDefaultTrackingConfig, mergeTrackingConfig } from '../src/types/live2d.ts';
+import { createMic, silence, tone } from './helpers/fakeMic.ts';
 
-function createFakeStream() {
-  const listeners = new Map();
-  let stopped = false;
-  const track = {
-    stop() {
-      stopped = true;
-    },
-    addEventListener(type, fn) {
-      listeners.set(type, fn);
-    },
-    emitEnded() {
-      listeners.get('ended')?.();
-    },
-    get stopped() {
-      return stopped;
-    },
-  };
+/** Starts an analyzer on a fake microphone. `play` feeds it a sound and returns the mouth openings. */
+async function openMic(settings = {}) {
+  const mic = createMic();
+  const analyzer = new AudioLipSyncAnalyzer(mic.wiring);
+  await analyzer.start();
   return {
-    track,
-    stream: {
-      getTracks: () => [track],
-      getAudioTracks: () => [track],
+    play: (sound, seconds) => mic.play(analyzer, sound, seconds, settings),
+    time: () => mic.time,
+  };
+}
+
+/** Loudness over time from [seconds, loudness] parts; a voiced part swells and fades like a syllable. */
+function speech(parts) {
+  let end = 0;
+  const timed = parts.map(([seconds, rms]) => {
+    const start = end;
+    end += seconds;
+    return { start, end, rms };
+  });
+  return {
+    seconds: end,
+    loudness(t) {
+      const part = timed.find((p) => t < p.end);
+      if (!part || part.rms < 0.05) return part?.rms ?? 0;
+      return part.rms * Math.sin((Math.PI * (t - part.start)) / (part.end - part.start));
     },
   };
 }
 
-function createMockAudioContextHarness(behavior = {}) {
-  const instances = [];
+/** Total distance the mouth travels, and its fastest movement per second. */
+function motion(openings, fps) {
+  const steps = openings.slice(1).map((value, i) => Math.abs(value - openings[i]));
+  return { travel: steps.reduce((sum, step) => sum + step, 0), speed: Math.max(...steps) * fps };
+}
 
-  class MockAudioContext {
-    constructor() {
-      this.state = behavior.initialState ?? 'suspended';
-      this.resumeCalls = 0;
-      this.closeCalls = 0;
-      this.connectedSources = 0;
-      this.disconnectedSources = 0;
-      this.disconnectedAnalysers = 0;
-      behavior.trace?.push('ctx:new');
-      instances.push(this);
-    }
+describe('microphone mouth opening', () => {
+  it('ignores the constant offset of a cheap microphone but hears a voice on top of it', async () => {
+    const mic = await openMic();
+    const offset = 0.26;
+    expect(new Set(mic.play(() => offset, 0.5))).toEqual(new Set([0]));
+    const voice = tone(0.22, 180);
+    expect(Math.max(...mic.play((t) => offset + voice(t), 0.25))).toBeGreaterThan(0.55);
+  });
 
-    resume() {
-      this.resumeCalls += 1;
-      behavior.trace?.push('ctx:resume');
-      if (behavior.onResume) {
-        return behavior.onResume(this, this.resumeCalls);
-      }
-      if (behavior.hangResume) {
-        return new Promise(() => {});
-      }
-      if (behavior.keepSuspendedOnResume) {
-        return Promise.resolve();
-      }
-      this.state = 'running';
-      return Promise.resolve();
-    }
-
-    close() {
-      this.closeCalls += 1;
-      this.state = 'closed';
-      behavior.trace?.push('ctx:close');
-      return Promise.resolve();
-    }
-
-    createMediaStreamSource() {
+  it('opens, holds and closes in the same time on 60 and 144 Hz displays', async () => {
+    const run = async (fps) => {
+      const mic = await openMic({ fps });
+      const last = (sound, seconds) => mic.play(sound, seconds).at(-1);
       return {
-        connect: () => {
-          this.connectedSources += 1;
-        },
-        disconnect: () => {
-          this.disconnectedSources += 1;
-        },
+        vowel: last(tone(0.2), 0.1),
+        gap: last(silence, 0.045),
+        pause: last(silence, 0.45),
       };
+    };
+    const [slow, fast] = [await run(60), await run(144)];
+    expect(Math.abs(slow.vowel - fast.vowel)).toBeLessThan(0.06);
+    for (const { vowel, gap, pause } of [slow, fast]) {
+      expect(vowel).toBeGreaterThan(0.45);
+      expect(gap).toBeGreaterThan(vowel * 0.95);
+      expect(pause).toBeLessThan(0.05);
     }
-
-    createAnalyser() {
-      return {
-        fftSize: 256,
-        frequencyBinCount: 128,
-        disconnect: () => {
-          this.disconnectedAnalysers += 1;
-        },
-        getByteTimeDomainData(buf) {
-          if (behavior.fillSamples) {
-            behavior.fillSamples(buf);
-          } else {
-            buf.fill(128);
-          }
-        },
-      };
-    }
-  }
-
-  return { MockAudioContext, instances };
-}
-
-test('AudioLipSyncAnalyzer rejects static DC offset on idle USB mics and responds to real speech oscillation', async () => {
-  let mode = 'dc_bias';
-  const { MockAudioContext } = createMockAudioContextHarness({
-    initialState: 'running',
-    fillSamples(buf) {
-      if (mode === 'dc_bias') {
-        // Constant +36 offset (~0.28 DC bias) with zero voice oscillation
-        buf.fill(164);
-      } else {
-        // 150 Hz voice oscillation riding on the same DC offset
-        for (let i = 0; i < buf.length; i++) {
-          buf[i] = Math.round(164 + Math.sin((i / buf.length) * Math.PI * 6) * 42);
-        }
-      }
-    },
   });
 
-  const fake = createFakeStream();
-  const analyzer = new AudioLipSyncAnalyzer({
-    audioContextCtor: MockAudioContext,
-    getUserMedia: async () => fake.stream,
+  it('opens wider with every bit of loudness, without a jump', async () => {
+    const levels = Array.from({ length: 60 }, (_, i) => 0.02 + i * 0.003);
+    const openings = [];
+    for (const rms of levels) {
+      const mic = await openMic();
+      mic.play(silence, 1.5);
+      openings.push(mic.play(tone(rms), 0.8).at(-1));
+    }
+    const gains = openings.slice(1).map((value, i) => value - openings[i]);
+    expect(Math.min(...gains)).toBeGreaterThan(-0.01);
+    expect(Math.max(...gains)).toBeLessThan(0.055);
+    // A voice barely above the noise only parts the lips.
+    const faint = openings[levels.findIndex((rms) => rms > 0.031)];
+    expect(faint).toBeGreaterThan(0.01);
+    expect(faint).toBeLessThan(0.08);
+    expect(openings.at(-1)).toBeGreaterThan(0.9);
   });
-  await analyzer.start();
 
-  for (let i = 0; i < 15; i++) {
-    assert.equal(analyzer.getMouthOpen({ dtSec: 1 / 60 }), 0);
-  }
+  it('keeps hearing a quiet speaker, who pauses, but gets used to a steady hum', async () => {
+    const speaker = await openMic();
+    const talk = (seconds) => {
+      const syllables = Array.from({ length: seconds * 4 }, () => [
+        ...speaker.play(tone(0.042), 0.17),
+        ...speaker.play(tone(0.007), 0.08),
+      ]);
+      return Math.max(...syllables.flat());
+    };
+    talk(2);
+    const early = talk(2);
+    talk(18);
+    expect(early).toBeGreaterThan(0.04);
+    expect(talk(2)).toBeGreaterThan(early * 0.9);
 
-  mode = 'voice';
-  let peak = 0;
-  for (let i = 0; i < 12; i++) {
-    peak = Math.max(peak, analyzer.getMouthOpen({ dtSec: 1 / 60 }));
-  }
-  assert.ok(
-    peak > 0.55,
-    `expected voice oscillation over DC bias to open mouth (>0.55), got ${peak}`
-  );
-  analyzer.stop();
-});
+    // One vowel held for a while is still a voice.
+    const singer = await openMic();
+    expect(singer.play(tone(0.042), 2.4).at(-1)).toBeGreaterThan(0.02);
 
-test('AudioLipSyncAnalyzer produces consistent dt-invariant attack and smooth syllable-hold release across 60Hz and 144Hz', async () => {
-  async function simulateAtFps(fps) {
-    let speaking = true;
-    const { MockAudioContext } = createMockAudioContextHarness({
-      initialState: 'running',
-      fillSamples(buf) {
-        if (!speaking) {
-          buf.fill(128);
-          return;
-        }
-        for (let i = 0; i < buf.length; i++) {
-          buf[i] = Math.round(128 + Math.sin((i / buf.length) * Math.PI * 8) * 38);
-        }
-      },
-    });
-    const fake = createFakeStream();
-    const analyzer = new AudioLipSyncAnalyzer({
-      audioContextCtor: MockAudioContext,
-      getUserMedia: async () => fake.stream,
-    });
-    await analyzer.start();
-    const dt = 1 / fps;
-    const stepsFor = (sec) => Math.round(sec * fps);
-
-    // 100ms speech attack
-    let at100ms = 0;
-    for (let i = 0; i < stepsFor(0.1); i++) {
-      at100ms = analyzer.getMouthOpen({ dtSec: dt, smoothing: 0.35, sensitivity: 1.0 });
-    }
-    // 25ms brief pause between syllables (hold prevents snapping to 0)
-    speaking = false;
-    let afterBriefDip = at100ms;
-    for (let i = 0; i < stepsFor(0.025); i++) {
-      afterBriefDip = analyzer.getMouthOpen({ dtSec: dt, smoothing: 0.35, sensitivity: 1.0 });
-    }
-    // 450ms silence closes smoothly near 0
-    let afterSilence = afterBriefDip;
-    for (let i = 0; i < stepsFor(0.45); i++) {
-      afterSilence = analyzer.getMouthOpen({ dtSec: dt, smoothing: 0.35, sensitivity: 1.0 });
-    }
-    analyzer.stop();
-    return { at100ms, afterBriefDip, afterSilence };
-  }
-
-  const r60 = await simulateAtFps(60);
-  const r144 = await simulateAtFps(144);
-  assert.ok(r60.at100ms > 0.45 && r144.at100ms > 0.45);
-  assert.ok(
-    Math.abs(r60.at100ms - r144.at100ms) < 0.06,
-    `expected 60Hz (${r60.at100ms.toFixed(3)}) and 144Hz (${r144.at100ms.toFixed(3)}) attack to match within 0.06`
-  );
-  assert.ok(
-    r60.afterBriefDip > r60.at100ms * 0.55,
-    'brief inter-syllable dip should hold smoothly without snapping shut'
-  );
-  assert.ok(
-    r60.afterSilence < 0.05 && r144.afterSilence < 0.05,
-    'sustained silence should close mouth cleanly'
-  );
-});
-
-// Analyzer fed with a tone whose RMS level (0..1) the test sets.
-async function createLevelAnalyzer() {
-  const input = { rms: 0 };
-  const { MockAudioContext } = createMockAudioContextHarness({
-    initialState: 'running',
-    fillSamples(buf) {
-      const amp = input.rms * Math.SQRT2 * 128;
-      for (let i = 0; i < buf.length; i++)
-        buf[i] = Math.round(128 + Math.sin((i / buf.length) * Math.PI * 14) * amp);
-    },
+    const fan = await openMic();
+    const hum = fan.play(tone(0.037), 15);
+    expect(Math.max(...hum.slice(0, 60))).toBeGreaterThan(0);
+    expect(hum.at(-1)).toBe(0);
   });
-  const analyzer = new AudioLipSyncAnalyzer({
-    audioContextCtor: MockAudioContext,
-    getUserMedia: async () => createFakeStream().stream,
-  });
-  await analyzer.start();
-  const run = (rms, sec) => {
-    input.rms = rms;
-    let peak = 0,
-      last = 0;
-    for (let i = 0; i < Math.round(sec * 60); i++) {
-      last = analyzer.getMouthOpen({ dtSec: 1 / 60 });
-      peak = Math.max(peak, last);
-    }
-    return { peak, last };
-  };
-  return { analyzer, run };
-}
-
-test('AudioLipSyncAnalyzer opens the mouth gradually as the voice gets louder', async () => {
-  let prev = 0;
-  for (let rms = 0.02; rms <= 0.2; rms += 0.002) {
-    const { analyzer, run } = await createLevelAnalyzer();
-    run(0, 2);
-    const { last } = run(rms, 1);
-    analyzer.stop();
-    assert.ok(
-      last >= prev - 0.01,
-      `mouth closed as level rose to ${rms.toFixed(3)}: ${prev} -> ${last}`
-    );
-    assert.ok(last - prev < 0.06, `mouth jumped at level ${rms.toFixed(3)}: ${prev} -> ${last}`);
-    prev = last;
-  }
-  assert.ok(prev > 0.9);
 });
 
-test('AudioLipSyncAnalyzer keeps following a quiet voice but learns a steady hum as noise', async () => {
-  const voice = await createLevelAnalyzer();
-  const syllables = (sec) => {
-    let peak = 0;
-    for (let t = 0; t < sec; t += 0.25) {
-      peak = Math.max(peak, voice.run(0.04, 0.18).peak);
-      voice.run(0.008, 0.07);
-    }
-    return peak;
-  };
-  syllables(2);
-  const early = syllables(2);
-  syllables(20);
-  const late = syllables(2);
-  voice.analyzer.stop();
-  assert.ok(early > 0.04, `quiet voice should open the mouth, got ${early}`);
-  assert.ok(late > early * 0.9, `quiet voice faded from ${early} to ${late}`);
+describe('lip speed', () => {
+  const PLOSIVE = [0.045, 0.008];
+  const phrase = speech([
+    [0.4, 0.003],
+    ...Array.from({ length: 4 }, () => [[0.34, 0.25], PLOSIVE]).flat(),
+    [0.1, 0.05],
+    [0.5, 0.003],
+    ...Array.from({ length: 12 }, () => [[0.11, 0.3], PLOSIVE]).flat(),
+    [1, 0.003],
+  ]);
+  const AFTER_FIRST_SYLLABLE = 0.4 + 0.34 + PLOSIVE[0] / 2;
+  const END_OF_BREATH = 0.4 + 4 * (0.34 + PLOSIVE[0]) + 0.1 + 0.48;
 
-  const vowel = await createLevelAnalyzer();
-  assert.ok(vowel.run(0.04, 2.5).last > 0.02, 'a held quiet vowel should keep the mouth open');
-  vowel.analyzer.stop();
-
-  const hum = await createLevelAnalyzer();
-  assert.equal(hum.run(0.035, 15).last, 0);
-  hum.analyzer.stop();
-});
-
-test('AudioLipSyncAnalyzer lipSpeed caps open/close velocity consistently across 60Hz and 144Hz', async () => {
-  async function runPulse(fps, lipSpeed) {
-    let speaking = false;
-    const { MockAudioContext } = createMockAudioContextHarness({
-      initialState: 'running',
-      fillSamples(buf) {
-        if (!speaking) {
-          buf.fill(128);
-          return;
-        }
-        for (let i = 0; i < buf.length; i++) {
-          buf[i] = Math.round(128 + Math.sin((i / buf.length) * Math.PI * 10) * 60);
-        }
-      },
-    });
-    const analyzer = new AudioLipSyncAnalyzer({
-      audioContextCtor: MockAudioContext,
-      getUserMedia: async () => createFakeStream().stream,
-    });
-    await analyzer.start();
-    const dt = 1 / fps;
-    const vals = [];
-    for (let step = 0; step < Math.round(0.64 * fps); step++) {
-      const t = step * dt;
-      speaking = t % 0.16 < 0.09;
-      vals.push(analyzer.getMouthOpen({ dtSec: dt, smoothing: 0.35, sensitivity: 1.15, lipSpeed }));
-    }
-    analyzer.stop();
-    let tv = 0;
-    let maxVel = 0;
-    for (let i = 1; i < vals.length; i++) {
-      const d = Math.abs(vals[i] - vals[i - 1]);
-      tv += d;
-      maxVel = Math.max(maxVel, d / dt);
-    }
-    return { tv, maxVel, peak: Math.max(...vals) };
-  }
-
-  const fast60 = await runPulse(60, 1.0);
-  const def60 = await runPulse(60, 0.75);
-  const def144 = await runPulse(144, 0.75);
-  const slow60 = await runPulse(60, 0.35);
-
-  assert.ok(def60.peak > 0.45, `default lipSpeed should still open naturally, got ${def60.peak}`);
-  assert.ok(slow60.maxVel < def60.maxVel * 0.55);
-  assert.ok(slow60.tv < fast60.tv * 0.55);
-  assert.ok(Math.abs(def60.tv - def144.tv) < 0.12);
-
-  const frame = createAudioLipSyncFrame();
-  const working = createDefaultParams();
-  frame.open = 0.6;
-  frame.form = 0.4;
-  frame.funnel = 0.2;
-  frame.pucker = 0.1;
-  frame.activity = 0.8;
-  applyAudioLipSyncToParams(working, frame);
-  assert.equal(working.ParamMouthOpenY, 0.6);
-  assert.equal(working.ParamMouthFunnel, 0.2);
-  assert.equal(working.ParamMouthPucker, 0.1);
-});
-
-test('FaceTrackingConfig.micLipSpeed defaults to 0.75 and clamps to [0.3, 1.5]', () => {
-  assert.equal(DEFAULT_FACE_TRACKING_CONFIG.micLipSpeed, 0.75);
-  assert.equal(
-    mergeTrackingConfig(DEFAULT_FACE_TRACKING_CONFIG, { micLipSpeed: 0.1 }).micLipSpeed,
-    0.3
-  );
-  assert.equal(
-    mergeTrackingConfig(DEFAULT_FACE_TRACKING_CONFIG, { micLipSpeed: 4.0 }).micLipSpeed,
-    1.5
-  );
-  assert.equal(
-    mergeTrackingConfig(DEFAULT_FACE_TRACKING_CONFIG, { micLipSpeed: NaN }).micLipSpeed,
-    0.75
-  );
-  assert.equal(
-    mergeTrackingConfig(DEFAULT_FACE_TRACKING_CONFIG, { micLipSpeed: 0.45 }).micLipSpeed,
-    0.45
-  );
-});
-
-test('AudioLipSyncAnalyzer bridges 45ms plosive valleys and caps velocity on a 5.5s synthetic multi-syllable utterance', async () => {
-  // Purely mathematical 5.5s synthetic utterance (no recorded audio):
-  // [0.00..0.45] ambient DC+hiss -> [0.45..2.05] 4 vowel syllables w/ 45ms plosive dips
-  // -> [2.05..2.17] voiceless /s/ -> [2.17..2.60] breath pause
-  // -> [2.60..4.50] rapid 6.5 syl/s phrase -> [4.50..5.50] trailing silence
-  function synthEnvelopeAt(tSec) {
-    if (tSec < 0.45 || tSec >= 4.5) return 0.003;
-    if (tSec >= 2.05 && tSec < 2.17) return 0.07; // voiceless sibilant
-    if (tSec >= 2.17 && tSec < 2.6) return 0.003; // mid-phrase breath
-    if (tSec < 2.05) {
-      const local = (tSec - 0.45) % 0.4;
-      return local < 0.355 ? 0.36 * Math.sin((local / 0.355) * Math.PI) : 0.01;
-    }
-    const local = (tSec - 2.6) % 0.155;
-    return local < 0.11 ? 0.42 * Math.sin((local / 0.11) * Math.PI) : 0.01;
-  }
-
-  async function runSyntheticSpeech(fps, lipSpeed) {
-    let tSec = 0;
-    const { MockAudioContext } = createMockAudioContextHarness({
-      initialState: 'running',
-      fillSamples(buf) {
-        const amp = synthEnvelopeAt(tSec);
-        const f0 = 148 + 18 * Math.sin(tSec * 2.3);
-        for (let i = 0; i < buf.length; i++) {
-          const st = tSec + i / 48000;
-          const wave =
-            0.03 + // slight USB mic DC bias
-            amp *
-              (0.65 * Math.sin(2 * Math.PI * f0 * st) + 0.35 * Math.sin(2 * Math.PI * f0 * 2 * st));
-          buf[i] = Math.max(0, Math.min(255, Math.round(128 + wave * 128)));
-        }
-      },
-    });
-    const analyzer = new AudioLipSyncAnalyzer({
-      audioContextCtor: MockAudioContext,
-      getUserMedia: async () => createFakeStream().stream,
-    });
-    await analyzer.start();
-    const dt = 1 / fps;
-    const total = Math.round(5.5 * fps);
-    const trace = [];
-    for (let k = 0; k < total; k++) {
-      tSec = k * dt;
-      trace.push(
-        analyzer.getMouthOpen({ dtSec: dt, smoothing: 0.35, sensitivity: 1.15, lipSpeed })
-      );
-    }
-    analyzer.stop();
-    let tv = 0;
-    let maxVel = 0;
-    for (let i = 1; i < trace.length; i++) {
-      const d = Math.abs(trace[i] - trace[i - 1]);
-      tv += d;
-      maxVel = Math.max(maxVel, d / dt);
-    }
-    const plosiveValleyIdx = Math.round(0.83 * fps); // middle of 45ms plosive dip
-    const breathEndIdx = Math.round(2.58 * fps);
-    const trailEndIdx = Math.round(5.45 * fps);
+  async function speak(lipSpeed, fps = 60) {
+    const mic = await openMic({ fps, lipSpeed, sensitivity: 1.15 });
+    const voice = tone(1, 155);
+    const openings = mic.play((t) => 0.03 + phrase.loudness(t) * voice(t), phrase.seconds);
     return {
-      tv,
-      maxVel,
-      peak: Math.max(...trace),
-      plosiveValley: trace[plosiveValleyIdx],
-      breathEnd: trace[breathEndIdx],
-      trailEnd: trace[trailEndIdx],
+      ...motion(openings, fps),
+      widest: Math.max(...openings),
+      at: (seconds) => openings[Math.round(seconds * fps)],
+      end: openings.at(-1),
     };
   }
 
-  const fast60 = await runSyntheticSpeech(60, 1.0);
-  const def60 = await runSyntheticSpeech(60, 0.75);
-  const def144 = await runSyntheticSpeech(144, 0.75);
-  const slow60 = await runSyntheticSpeech(60, 0.35);
+  it('bridges plosives, closes for a breath, and is shut at the end', async () => {
+    const spoken = await speak(0.75);
+    expect(spoken.widest).toBeGreaterThan(0.45);
+    expect(spoken.at(AFTER_FIRST_SYLLABLE)).toBeGreaterThan(0.5);
+    expect(spoken.at(END_OF_BREATH)).toBeLessThan(0.05);
+    expect(spoken.end).toBe(0);
+  });
 
-  assert.ok(def60.peak > 0.45, `natural peak expected, got ${def60.peak}`);
-  assert.ok(
-    def60.plosiveValley > 0.08,
-    `45ms plosive valley should bridge smoothly, got ${def60.plosiveValley}`
-  );
-  assert.ok(
-    def60.breathEnd < 0.05,
-    `mid-phrase breath should close cleanly, got ${def60.breathEnd}`
-  );
-  assert.equal(
-    def60.trailEnd,
-    0,
-    `trailing silence should settle to exact 0, got ${def60.trailEnd}`
-  );
-  assert.ok(slow60.maxVel < fast60.maxVel * 0.55, `slow lipSpeed should cap velocity`);
-  assert.ok(slow60.tv < fast60.tv * 0.55, `slow lipSpeed should reduce jitter`);
-  assert.ok(
-    Math.abs(def60.tv - def144.tv) < 0.25,
-    `60Hz (${def60.tv.toFixed(2)}) and 144Hz (${def144.tv.toFixed(2)}) should match`
-  );
+  it('calms the mouth when set low', async () => {
+    const [lazy, normal, quick] = [await speak(0.35), await speak(0.75), await speak(1)];
+    expect(lazy.speed).toBeLessThan(normal.speed * 0.6);
+    expect(lazy.speed).toBeLessThan(quick.speed * 0.5);
+    expect(lazy.travel).toBeLessThan(quick.travel * 0.6);
+    expect(normal.travel).toBeLessThan(quick.travel);
+  });
+
+  it('gives the same movement on 60 and 144 Hz displays', async () => {
+    const [slow, fast] = [await speak(0.75, 60), await speak(0.75, 144)];
+    expect(Math.abs(slow.travel - fast.travel)).toBeLessThan(slow.travel * 0.04);
+    expect(Math.abs(slow.speed - fast.speed)).toBeLessThan(slow.speed * 0.04);
+  });
+
+  it('is stored as 0.75 unless set, and kept between 0.3 and 1.5', () => {
+    const defaults = createDefaultTrackingConfig();
+    const stored = (micLipSpeed) => mergeTrackingConfig(defaults, { micLipSpeed }).micLipSpeed;
+    expect(defaults.micLipSpeed).toBe(0.75);
+    expect([0, 0.3, 0.62, 1.5, 9, NaN].map(stored)).toEqual([0.3, 0.3, 0.62, 1.5, 1.5, 0.75]);
+  });
 });

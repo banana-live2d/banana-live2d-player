@@ -1,96 +1,95 @@
-import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   analyzeAudioBuffer,
   buildVisemeTimeline,
   findSegmentByChar,
   hasAudibleEnergy,
   sampleAudioFrame,
-  type VisemeTimeline,
 } from '../src/lipsync.ts';
 
-function nonRestVisemes(tl: VisemeTimeline) {
-  return tl.segments.filter((s) => s.viseme !== 'REST').map((s) => s.viseme);
+/** The mouth shapes of a text, one letter each, with `-` for a closed mouth. */
+async function mouthShapes(text: string): Promise<string> {
+  const { segments } = await buildVisemeTimeline(text, 1);
+  return segments.map(({ viseme }) => (viseme === 'REST' ? '-' : viseme)).join('');
 }
 
-function makeAudioBufferFromFrameRms(rmsPerFrame: number[], hopMs = 10, sampleRate = 16000) {
-  const hopSamples = Math.max(1, Math.round((sampleRate * hopMs) / 1000));
-  const data = new Float32Array(rmsPerFrame.length * hopSamples);
-  for (let f = 0; f < rmsPerFrame.length; f++) {
-    const amp = rmsPerFrame[f] * Math.SQRT2;
-    const base = f * hopSamples;
-    for (let i = 0; i < hopSamples; i++) {
-      data[base + i] = amp * Math.sin((2 * Math.PI * 300 * (base + i)) / sampleRate);
+const vowels = async (text: string) => (await mouthShapes(text)).replaceAll('-', '');
+
+describe('Japanese mouth shapes', () => {
+  it.each([
+    ['A', 'やヤわヷ'],
+    ['I', 'ゐヸ'],
+    ['U', 'ゆユゔヴ'],
+    ['E', 'ゑヹ'],
+    ['O', 'よヨをヺ'],
+  ])('reads the vowel %s in each of %s', async (vowel, letters) => {
+    for (const kana of letters) {
+      expect(await vowels(kana), kana).toBe(vowel);
+      expect((await buildVisemeTimeline(kana, 1)).totalMs).toBeGreaterThan(0);
     }
-  }
-  return {
-    duration: data.length / sampleRate,
-    length: data.length,
-    numberOfChannels: 1,
-    sampleRate,
-    getChannelData: () => data,
-  } as unknown as AudioBuffer;
-}
-
-test('Japanese kana rows map や/ゆ/よ/わ/を and rare/voiced kana to true AIUEO columns', async () => {
-  const cases: Array<[string, string[]]> = [
-    ['や', ['A']],
-    ['ゆ', ['U']],
-    ['よ', ['O']],
-    ['ヤ', ['A']],
-    ['ユ', ['U']],
-    ['ヨ', ['O']],
-    ['わ', ['A']],
-    ['を', ['O']],
-    ['ゐ', ['I']],
-    ['ゑ', ['E']],
-    ['ゔ', ['U']],
-    ['ヴ', ['U']],
-    ['ヷ', ['A']],
-    ['ヸ', ['I']],
-    ['ヹ', ['E']],
-    ['ヺ', ['O']],
-  ];
-  for (const [kana, expected] of cases) {
-    const tl = await buildVisemeTimeline(kana, 1);
-    assert.deepEqual(nonRestVisemes(tl), expected, `expected ${kana} -> ${expected.join(',')}`);
-    assert.ok(tl.totalMs > 0);
-  }
+  });
 });
 
-test('Korean Hangul syllables (NFC/NFD) and compatibility Jamo decompose into accurate AIUEO visemes', async () => {
-  const hello = await buildVisemeTimeline('안녕하세요', 1);
-  assert.ok(hello.totalMs > 700);
-  assert.deepEqual(nonRestVisemes(hello), ['A', 'I', 'O', 'A', 'E', 'I', 'O']);
+describe('Korean mouth shapes', () => {
+  const GREETING = '안녕하세요';
 
-  const helloNfd = await buildVisemeTimeline('안녕하세요'.normalize('NFD'), 1);
-  assert.deepEqual(nonRestVisemes(helloNfd), nonRestVisemes(hello));
-  assert.equal(findSegmentByChar(helloNfd, 3)?.viseme, 'I');
+  it('splits a syllable block into its glide and vowel', async () => {
+    // an - n(i)eo - ha - se - (i)o
+    expect(await vowels(GREETING)).toBe('AIOAEIO');
+    expect((await buildVisemeTimeline(GREETING, 1)).totalMs).toBeGreaterThan(700);
+  });
 
-  for (const bilabial of ['마', '바', '빠', '파']) {
-    const tl = await buildVisemeTimeline(bilabial, 1);
-    assert.equal(tl.segments[0]?.viseme, 'REST');
-    assert.equal(tl.segments[1]?.viseme, 'A');
-  }
+  it('reads text whose blocks are stored as separate letters the same way', async () => {
+    const apart = GREETING.normalize('NFD');
+    expect(apart.length).toBeGreaterThan(GREETING.length);
+    expect(await mouthShapes(apart)).toBe(await mouthShapes(GREETING));
+    // Characters 0-2 are the first block; the second one begins with the glide.
+    const timeline = await buildVisemeTimeline(apart, 1);
+    expect(findSegmentByChar(timeline, 3)?.viseme).toBe('I');
+  });
 
-  assert.deepEqual(nonRestVisemes(await buildVisemeTimeline('ㅠㅠ', 1)), ['I', 'U', 'I', 'U']);
-  assert.ok(nonRestVisemes(await buildVisemeTimeline('ㅋㅋㅋ', 1)).length > 0);
+  it('closes the lips before a vowel that begins with m, b, bb or p', async () => {
+    for (const block of '마바빠파') expect(await mouthShapes(block), block).toMatch(/^-A/);
+  });
+
+  it('gives chat letters without a block a shape too', async () => {
+    expect(await vowels('ㅠㅠ')).toBe('IUIU');
+    expect(await vowels('ㅋㅋㅋ')).not.toBe('');
+  });
 });
 
-test('analyzeAudioBuffer detects tightly trimmed 0%-silence utterances and hasAudibleEnergy gates silence', () => {
-  const steadyLoud = Array.from({ length: 40 }, () => 0.18);
-  const loudAnalysis = analyzeAudioBuffer(makeAudioBufferFromFrameRms(steadyLoud), 10);
-  assert.equal(loudAnalysis.islands.length, 1);
-  assert.ok(loudAnalysis.energy[20] > 0.9);
-  assert.equal(hasAudibleEnergy(loudAnalysis), true);
+describe('speech in a recording', () => {
+  /** Analyses a 250 Hz tone whose loudness changes as listed: [milliseconds, loudness]. */
+  function analyse(...parts: Array<[ms: number, rms: number]>) {
+    const samples = parts.flatMap(([ms, rms]) =>
+      Array.from({ length: ms * 16 }, (_, i) => rms * Math.SQRT2 * Math.sin((Math.PI * i) / 32))
+    );
+    return analyzeAudioBuffer({
+      sampleRate: 16000,
+      length: samples.length,
+      duration: samples.length / 16000,
+      numberOfChannels: 1,
+      getChannelData: () => Float32Array.from(samples),
+    } as unknown as AudioBuffer);
+  }
 
-  const wideDynamic = [...Array(40).fill(0.04), ...Array(10).fill(0.35)];
-  const wideAnalysis = analyzeAudioBuffer(makeAudioBufferFromFrameRms(wideDynamic), 10);
-  assert.equal(wideAnalysis.islands.length, 1);
-  assert.equal(sampleAudioFrame(wideAnalysis, 200).voiced, true);
-  assert.ok(sampleAudioFrame(wideAnalysis, 200).energy > 0.15);
+  it('is found when the recording has no silence to compare with', () => {
+    const loud = analyse([400, 0.2]);
+    expect(loud.islands).toHaveLength(1);
+    expect(sampleAudioFrame(loud, 200).energy).toBeGreaterThan(0.9);
+    expect(hasAudibleEnergy(loud)).toBe(true);
+  });
 
-  const silentAnalysis = analyzeAudioBuffer(makeAudioBufferFromFrameRms(Array(60).fill(0.001)), 10);
-  assert.equal(silentAnalysis.islands.length, 0);
-  assert.equal(hasAudibleEnergy(silentAnalysis), false);
+  it('includes a quiet stretch before a loud one', () => {
+    const rising = analyse([400, 0.045], [120, 0.35]);
+    expect(rising.islands).toHaveLength(1);
+    expect(sampleAudioFrame(rising, 210)).toMatchObject({ voiced: true });
+    expect(sampleAudioFrame(rising, 210).energy).toBeGreaterThan(0.15);
+  });
+
+  it('is not found in faint noise', () => {
+    const faint = analyse([600, 0.0012]);
+    expect(faint.islands).toEqual([]);
+    expect(hasAudibleEnergy(faint)).toBe(false);
+  });
 });

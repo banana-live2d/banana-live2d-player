@@ -15,29 +15,7 @@ import {
 } from '../src/engine/iphoneTracker.ts';
 import { computeArkitMouthCheekParams } from '../src/engine/arkitMouthCheek.ts';
 import { createDefaultTrackingConfig } from '../src/types/live2d.ts';
-
-/** Builds a column-major 4x4 matrix for R = Rz(roll) * Ry(yaw) * Rx(pitch) with translation (tx, ty, tz). */
-function composeColumnMajorMatrix(yawDeg, pitchDeg, rollDeg, tx = 0, ty = 0, tz = -40) {
-  const rad = Math.PI / 180;
-  const cy = Math.cos(yawDeg * rad);
-  const sy = Math.sin(yawDeg * rad);
-  const cx = Math.cos(pitchDeg * rad);
-  const sx = Math.sin(pitchDeg * rad);
-  const cz = Math.cos(rollDeg * rad);
-  const sz = Math.sin(rollDeg * rad);
-
-  const r00 = cz * cy;
-  const r10 = sz * cy;
-  const r20 = -sy;
-  const r01 = cz * sy * sx - sz * cx;
-  const r11 = sz * sy * sx + cz * cx;
-  const r21 = cy * sx;
-  const r02 = cz * sy * cx + sz * sx;
-  const r12 = sz * sy * cx - cz * sx;
-  const r22 = cy * cx;
-
-  return new Float32Array([r00, r10, r20, 0, r01, r11, r21, 0, r02, r12, r22, 0, tx, ty, tz, 1]);
-}
+import { headMatrix } from './helpers/fakeWebcam.ts';
 
 const ZERO_EYE_CAL = {
   eyeLeftPitch: 0,
@@ -52,13 +30,13 @@ const ZERO_EYE_CAL = {
 
 describe('MediaPipe column-major matrix extraction', () => {
   it('recovers ZYX yaw, pitch, and roll angles including gimbal-lock singularity', () => {
-    const pose = composeColumnMajorMatrix(18, -11, 14);
+    const pose = headMatrix({ yaw: 18, pitch: -11, roll: 14 });
     const euler = matrixToEulerDeg(pose);
     expect(euler.yaw).toBeCloseTo(18, 4);
     expect(euler.pitch).toBeCloseTo(-11, 4);
     expect(euler.roll).toBeCloseTo(14, 4);
 
-    const gimbal = composeColumnMajorMatrix(90, 20, 0);
+    const gimbal = headMatrix({ yaw: 90, pitch: 20 });
     const singular = matrixToEulerDeg(gimbal);
     expect(singular.yaw).toBeCloseTo(90, 4);
     expect(singular.roll).toBe(0);
@@ -66,11 +44,11 @@ describe('MediaPipe column-major matrix extraction', () => {
   });
 
   it('extracts translation and falls back safely for short, NaN, or zero-Z matrices', () => {
-    const mat = composeColumnMajorMatrix(0, 0, 0, 4.5, -2.25, -52);
+    const mat = headMatrix({ at: [4.5, -2.25, -52] });
     expect(matrixToTranslation(mat)).toEqual({ x: 4.5, y: -2.25, z: -52 });
 
     expect(matrixToTranslation([1, 2, 3])).toEqual({ x: 0, y: 0, z: -40 });
-    const zeroZ = composeColumnMajorMatrix(0, 0, 0, Number.NaN, 3, 0);
+    const zeroZ = headMatrix({ at: [Number.NaN, 3, 0] });
     expect(matrixToTranslation(zeroZ)).toEqual({ x: 0, y: 3, z: -40 });
   });
 });

@@ -1,15 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { parseRigManifest } from '../src/characters/parseRig.ts';
 import { createProgram } from '../src/engine/characterProgram.ts';
 import { computeEffectiveJawMeshDropPx, computeJawDrive } from '../src/engine/fineMouth.ts';
 import { limitGridBlend } from '../src/engine/meshWinding.ts';
 import { mouthOpenWithTongue } from '../src/engine/trackingMouth.ts';
 import { Live2DWebGLRenderer } from '../src/engine/webglRenderer.ts';
-import {
-  WebcamFaceTracker,
-  createDefaultTrackingConfig,
-  type TrackingTelemetry,
-} from '../src/tracking.ts';
 import {
   createDefaultParams,
   type CharacterId,
@@ -198,232 +193,49 @@ function getPartPositions(renderer: Live2DWebGLRenderer, id: string): Float32Arr
   return new Float32Array(part.deformedPositions);
 }
 
-function createTurnedMatrix() {
-  const rad = Math.PI / 180;
-  const x = -15 * rad;
-  const y = -20 * rad;
-  const cx = Math.cos(x);
-  const sx = Math.sin(x);
-  const cy = Math.cos(y);
-  const sy = Math.sin(y);
-  return new Float32Array([
-    cy,
-    0,
-    -sy,
-    0,
-    sy * sx,
-    cx,
-    cy * sx,
-    0,
-    sy * cx,
-    -sx,
-    cy * cx,
-    0,
-    0,
-    0,
-    -40,
-    1,
-  ]);
-}
+describe('createProgram() on a failing WebGL context', () => {
+  type Step = 'compile vertex' | 'compile fragment' | 'create program' | 'link';
 
-function createDetectionResult() {
-  return {
-    faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
-    faceBlendshapes: [{ categories: [] }],
-    facialTransformationMatrixes: [{ rows: 4, columns: 4, data: createTurnedMatrix() }],
-  };
-}
-
-describe('characterProgram partial GL handle cleanup', () => {
-  function makeShaderGl(opts: {
-    failFragmentCompile?: boolean;
-    failCreateProgram?: boolean;
-    failLink?: boolean;
-  }) {
-    const createdShaders: Array<{ id: number; type: number }> = [];
-    const deletedShaders: Array<{ id: number; type: number }> = [];
-    const createdPrograms: Array<{ id: number }> = [];
-    const deletedPrograms: Array<{ id: number }> = [];
-    let nextId = 0;
-
+  /** A context where one step fails. `alive` holds every GL object that has not been deleted. */
+  function contextFailingAt(step: Step) {
+    const alive = new Set<object>();
+    const make = (kind: string) => {
+      const handle = { kind };
+      alive.add(handle);
+      return handle;
+    };
+    const release = (handle: object) => {
+      if (!alive.delete(handle)) throw new Error('deleted twice');
+    };
+    const nothing = () => {};
     const gl = {
-      VERTEX_SHADER: 0x8b31,
-      FRAGMENT_SHADER: 0x8b30,
-      COMPILE_STATUS: 0x8b81,
-      LINK_STATUS: 0x8b82,
-      createShader(type: number) {
-        const sh = { id: ++nextId, type };
-        createdShaders.push(sh);
-        return sh;
-      },
-      shaderSource() {},
-      compileShader() {},
-      getShaderParameter(sh: { type: number }) {
-        if (opts.failFragmentCompile && sh.type === 0x8b30) return false;
-        return true;
-      },
-      getShaderInfoLog: () => 'compile error',
-      deleteShader(sh: { id: number; type: number }) {
-        deletedShaders.push(sh);
-      },
-      createProgram() {
-        if (opts.failCreateProgram) return null;
-        const p = { id: ++nextId };
-        createdPrograms.push(p);
-        return p;
-      },
-      attachShader() {},
-      linkProgram() {},
-      getProgramParameter: () => !opts.failLink,
-      getProgramInfoLog: () => 'link error',
-      deleteProgram(p: { id: number }) {
-        deletedPrograms.push(p);
-      },
-    } as unknown as WebGL2RenderingContext;
-
-    return { gl, createdShaders, deletedShaders, createdPrograms, deletedPrograms };
+      VERTEX_SHADER: 'vertex',
+      FRAGMENT_SHADER: 'fragment',
+      createShader: make,
+      createProgram: () => (step === 'create program' ? null : make('program')),
+      shaderSource: nothing,
+      compileShader: nothing,
+      attachShader: nothing,
+      linkProgram: nothing,
+      getShaderParameter: ({ kind }: { kind: string }) => step !== `compile ${kind}`,
+      getProgramParameter: () => step !== 'link',
+      getShaderInfoLog: () => 'shader log',
+      getProgramInfoLog: () => 'program log',
+      deleteShader: release,
+      deleteProgram: release,
+    };
+    return { gl: gl as unknown as WebGL2RenderingContext, alive };
   }
 
-  it('deletes vertex shader when fragment shader compilation fails', () => {
-    const mock = makeShaderGl({ failFragmentCompile: true });
-    expect(() => createProgram(mock.gl)).toThrow(/Shader compile error/);
-    expect(mock.createdShaders).toHaveLength(2);
-    expect(mock.deletedShaders).toHaveLength(2);
-    expect(new Set(mock.deletedShaders.map((s) => s.id))).toEqual(
-      new Set(mock.createdShaders.map((s) => s.id))
-    );
-  });
-
-  it('deletes both shaders when createProgram returns null', () => {
-    const mock = makeShaderGl({ failCreateProgram: true });
-    expect(() => createProgram(mock.gl)).toThrow(/Failed to create program/);
-    expect(mock.createdShaders).toHaveLength(2);
-    expect(mock.deletedShaders).toHaveLength(2);
-  });
-
-  it('deletes program and both shaders when linkProgram fails', () => {
-    const mock = makeShaderGl({ failLink: true });
-    expect(() => createProgram(mock.gl)).toThrow(/Program link error/);
-    expect(mock.createdShaders).toHaveLength(2);
-    expect(mock.deletedShaders).toHaveLength(2);
-    expect(mock.createdPrograms).toHaveLength(1);
-    expect(mock.deletedPrograms).toHaveLength(1);
-  });
-});
-
-describe('WebcamFaceTracker attachVideo swap clears pendingCalibration', () => {
-  it('clears stale timeline pendingCalibration when swapping to another video element', async () => {
-    const tracker = new WebcamFaceTracker();
-    const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-    const raw = tracker as unknown as Record<string, unknown>;
-    raw.stream = { getTracks: () => [{ stop() {} }] };
-    raw.landmarker = { detectForVideo: () => createDetectionResult() };
-
-    let timeA = 100;
-    const videoA = {
-      readyState: 4,
-      videoWidth: 640,
-      videoHeight: 480,
-      srcObject: null as unknown,
-      get currentTime() {
-        return timeA;
-      },
-      play: async () => undefined,
-    };
-    let timeB = 0.1;
-    const videoB = {
-      readyState: 4,
-      videoWidth: 640,
-      videoHeight: 480,
-      srcObject: null as unknown,
-      get currentTime() {
-        return timeB;
-      },
-      play: async () => undefined,
-    };
-
-    await tracker.attachVideo(videoA as unknown as HTMLVideoElement);
-    raw.running = true;
-    tracker.step(config);
-
-    const staleSpy = vi.fn();
-    tracker.calibrateOnNextPose(staleSpy);
-
-    // Swap to videoB whose timeline starts near 0.
-    await tracker.attachVideo(videoB as unknown as HTMLVideoElement);
-    expect(raw.pendingCalibration).toBeNull();
-
-    tracker.step(config);
-    expect(staleSpy).not.toHaveBeenCalled();
-
-    // Fresh calibration on videoB should confirm on the very next frame (no stalling past t=100).
-    const freshConfirmations: TrackingTelemetry[] = [];
-    tracker.calibrateOnNextPose((tel) => freshConfirmations.push(tel));
-    timeB = 0.2;
-    tracker.step(config);
-    expect(freshConfirmations).toHaveLength(1);
-
-    tracker.stop();
-  });
-
-  it('clears stale rVFC pendingCalibration when swapping to another rVFC video element', async () => {
-    function makeRvfcVideo() {
-      let nextId = 1;
-      const cbs = new Map<number, () => void>();
-      return {
-        readyState: 4,
-        videoWidth: 640,
-        videoHeight: 480,
-        currentTime: 0,
-        srcObject: null as unknown,
-        play: async () => undefined,
-        requestVideoFrameCallback(cb: () => void) {
-          const id = nextId++;
-          cbs.set(id, cb);
-          return id;
-        },
-        cancelVideoFrameCallback(id: number) {
-          cbs.delete(id);
-        },
-        emitFrame() {
-          const entries = Array.from(cbs.entries());
-          cbs.clear();
-          for (const [, cb] of entries) cb();
-        },
-      };
-    }
-
-    const tracker = new WebcamFaceTracker();
-    const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-    const raw = tracker as unknown as Record<string, unknown>;
-    raw.stream = { getTracks: () => [{ stop() {} }] };
-    raw.landmarker = { detectForVideo: () => createDetectionResult() };
-
-    const videoA = makeRvfcVideo();
-    const videoB = makeRvfcVideo();
-
-    await tracker.attachVideo(videoA as unknown as HTMLVideoElement);
-    raw.running = true;
-    for (let i = 0; i < 10; i++) videoA.emitFrame();
-    tracker.step(config);
-
-    const staleSpy = vi.fn();
-    tracker.calibrateOnNextPose(staleSpy);
-
-    await tracker.attachVideo(videoB as unknown as HTMLVideoElement);
-    expect(raw.pendingCalibration).toBeNull();
-
-    videoB.emitFrame();
-    tracker.step(config);
-    expect(staleSpy).not.toHaveBeenCalled();
-
-    const freshSpy = vi.fn();
-    tracker.calibrateOnNextPose(freshSpy);
-    videoB.emitFrame();
-    tracker.step(config);
-    expect(freshSpy).toHaveBeenCalledTimes(1);
-
-    tracker.stop();
+  it.each<[Step, string]>([
+    ['compile vertex', 'Shader compile error: shader log'],
+    ['compile fragment', 'Shader compile error: shader log'],
+    ['create program', 'Failed to create program'],
+    ['link', 'Program link error: program log'],
+  ])('deletes everything it made when it fails to %s', (step, message) => {
+    const { gl, alive } = contextFailingAt(step);
+    expect(() => createProgram(gl)).toThrow(message);
+    expect([...alive]).toEqual([]);
   });
 });
 

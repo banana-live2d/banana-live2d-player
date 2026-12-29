@@ -30,9 +30,9 @@ export interface EyeGazeOutput {
   rawGazeY: number;
 }
 
+/** NaN and infinities give 0, or `lo` where 0 is out of range. */
 function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
-  return Math.max(lo, Math.min(hi, v));
+  return Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : hi < 0 ? lo : 0));
 }
 
 function finiteOr(v: number | undefined, fallback: number): number {
@@ -60,6 +60,15 @@ function applySoftDeadzone(value: number, deadzone: number, innerSlope = 0.14): 
   return sign * clamp(innerEnd + excess * (1 - innerEnd), 0, 1);
 }
 
+// A desktop pet sits low on the screen and the camera above it, so watching the pet reads as
+// looking down by about this much. It is the resting gaze until the user calibrates one.
+const PET_REST_GAZE_Y = -0.36;
+
+/** Pet-mode gaze on one axis: measured from the resting gaze, with small glances toned down. */
+function petGaze(raw: number, rest: number, gain: number, sensitivity: number): number {
+  return applySoftDeadzone(clamp((raw - rest) * gain * sensitivity, -1, 1), 0.24);
+}
+
 /**
  * Compute Live2D eye-open and pupil gaze parameters from raw ARKit blendshapes.
  * In `petMode`, applies per-eye downward-gaze blink deadzone compensation,
@@ -67,9 +76,9 @@ function applySoftDeadzone(value: number, deadzone: number, innerSlope = 0.14): 
  * and soft gaze centering so looking down-right at a desktop pet stays natural.
  */
 export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
-  // rawGazeX is positive when the user looks toward their anatomical right (screen right);
-  // ParamEyeBallX > 0 moves the avatar's pupils toward screen right.
-  const gazeXSign = input.mirror ? 1 : -1;
+  // The raw gaze grows toward the user's own right. An avatar that mirrors the user looks to that
+  // side of the screen too, a facing one to the other.
+  const towardScreenRight = input.mirror ? 1 : -1;
   const eyeSens = finiteOr(input.eyeSensitivity, 1);
   const blinkL = finiteOr(input.blinkL, 0);
   const blinkR = finiteOr(input.blinkR, 0);
@@ -91,7 +100,7 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
     return {
       eyeLOpen: input.mirror ? rawEyeOpenR : rawEyeOpenL,
       eyeROpen: input.mirror ? rawEyeOpenL : rawEyeOpenR,
-      gazeX: clamp(rawGazeX * eyeSens * gazeXSign, -1, 1),
+      gazeX: clamp(rawGazeX * eyeSens, -1, 1) * towardScreenRight,
       gazeY: clamp(rawGazeY * eyeSens, -1, 1),
       rawGazeX,
       rawGazeY,
@@ -127,28 +136,14 @@ export function computeEyeAndGazeParams(input: EyeGazeRawInput): EyeGazeOutput {
   const rawEyeOpenL = clamp(1 - adjBlinkL * 1.15 * eyeSens + wideL * 0.34, 0, 1.2);
   const rawEyeOpenR = clamp(1 - adjBlinkR * 1.15 * eyeSens + wideR * 0.34, 0, 1.2);
 
-  // Gaze centering: lift default top-webcam downward pitch unless user explicitly calibrated posture
-  const centeredGazeX =
-    input.calibrationGazeX !== undefined && Number.isFinite(input.calibrationGazeX)
-      ? rawGazeX - input.calibrationGazeX
-      : rawGazeX;
-  const centeredGazeY =
-    input.calibrationGazeY !== undefined && Number.isFinite(input.calibrationGazeY)
-      ? rawGazeY - input.calibrationGazeY
-      : rawGazeY + 0.36;
-
-  const gazeX = clamp(
-    applySoftDeadzone(clamp(centeredGazeX * 0.85 * eyeSens, -1, 1), 0.24) * gazeXSign,
-    -1,
-    1
-  );
-  const gazeY = clamp(applySoftDeadzone(clamp(centeredGazeY * 0.82 * eyeSens, -1, 1), 0.24), -1, 1);
+  const restX = finiteOr(input.calibrationGazeX, 0);
+  const restY = finiteOr(input.calibrationGazeY, PET_REST_GAZE_Y);
 
   return {
     eyeLOpen: input.mirror ? rawEyeOpenR : rawEyeOpenL,
     eyeROpen: input.mirror ? rawEyeOpenL : rawEyeOpenR,
-    gazeX,
-    gazeY,
+    gazeX: petGaze(rawGazeX, restX, 0.85, eyeSens) * towardScreenRight,
+    gazeY: petGaze(rawGazeY, restY, 0.82, eyeSens),
     rawGazeX,
     rawGazeY,
   };

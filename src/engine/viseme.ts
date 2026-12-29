@@ -44,9 +44,9 @@ export interface VisemeTimeline {
 
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const KANA_RE = /[\u3041-\u309f\u30a0-\u30ff]/;
-const HANGUL_SYLLABLE_RE = /[\uac00-\ud7a3]/;
-const HANGUL_NFD_RE = /[\u1100-\u11ff]/;
-const HANGUL_JAMO_RE = /[\u3131-\u3163]/;
+const HANGUL_RE = /[\u3131-\u3163\uac00-\ud7a3]/;
+/** Decomposed Hangul: one character each for the first consonant, the vowel and the final. */
+const JAMO_RE = /[\u1100-\u11ff]/;
 const LATIN_RE = /[A-Za-z]/;
 const DIGIT_RE = /[0-9]/;
 
@@ -77,7 +77,7 @@ const PINYIN_INITIALS = [
   's',
 ];
 
-// Each row aligns strictly with the 5-column AIUEO grid; spaces mark missing vowel slots.
+// The column gives the vowel (A I U E O); a space keeps the kana after it in the right column.
 const KANA_ROWS = [
   'あいうえお',
   'かきくけこ',
@@ -106,47 +106,37 @@ const SMALL_GLIDE: Viseme[][] = [
   ['I', 'O'],
 ];
 
-// Unicode Hangul syllable decomposition constants (U+AC00..U+D7A3 and NFD Jamo U+1100..U+11FF)
-const HANGUL_BASE = 0xac00;
-const HANGUL_JUNGSEONG_COUNT = 21;
-const HANGUL_JONGSEONG_COUNT = 28;
-const HANGUL_NFD_L_START = 0x1100;
-const HANGUL_NFD_L_END = 0x1112;
-const HANGUL_NFD_V_START = 0x1161;
-const HANGUL_NFD_V_END = 0x1175;
-const HANGUL_COMPAT_VOWEL_START = 0x314f;
-const HANGUL_COMPAT_VOWEL_END = 0x3163;
+// How a two-shape Korean vowel divides its time: the glide is short, the main vowel carries on.
+const Y_GLIDE = [0.32, 0.68];
+const W_GLIDE = [0.34, 0.66];
+const SLOW_GLIDE = [0.38, 0.62];
 
-// Bilabial Hangul choseong initials: ㅁ(6), ㅂ(7), ㅃ(8), ㅍ(17)
-const HANGUL_BILABIAL_INITIALS = new Set([6, 7, 8, 17]);
-// Nasal / bilabial Hangul jongseong codas: ㄴ(4), ㅁ(16), ㅂ(17), ㅄ(18), ㅇ(21), ㅍ(26)
-const HANGUL_CLOSED_FINALS = new Set([4, 16, 17, 18, 21, 26]);
-
-// All 21 Hangul medial vowels (jungseong) in Unicode order:
-// ㅏ ㅐ ㅑ ㅒ ㅓ ㅔ ㅕ ㅖ ㅗ ㅘ ㅙ ㅚ ㅛ ㅜ ㅝ ㅞ ㅟ ㅠ ㅡ ㅢ ㅣ
-const HANGUL_MEDIAL_SHAPES: ReadonlyArray<Pick<SyllableShape, 'visemes' | 'weights'>> = [
-  { visemes: ['A'] },
-  { visemes: ['E'] },
-  { visemes: ['I', 'A'], weights: [0.32, 0.68] },
-  { visemes: ['I', 'E'], weights: [0.32, 0.68] },
-  { visemes: ['O'] },
-  { visemes: ['E'] },
-  { visemes: ['I', 'O'], weights: [0.32, 0.68] },
-  { visemes: ['I', 'E'], weights: [0.32, 0.68] },
-  { visemes: ['O'] },
-  { visemes: ['O', 'A'], weights: [0.34, 0.66] },
-  { visemes: ['O', 'E'], weights: [0.34, 0.66] },
-  { visemes: ['O', 'E'], weights: [0.38, 0.62] },
-  { visemes: ['I', 'O'], weights: [0.32, 0.68] },
-  { visemes: ['U'] },
-  { visemes: ['U', 'O'], weights: [0.34, 0.66] },
-  { visemes: ['U', 'E'], weights: [0.34, 0.66] },
-  { visemes: ['U', 'I'], weights: [0.38, 0.62] },
-  { visemes: ['I', 'U'], weights: [0.32, 0.68] },
-  { visemes: ['U'] },
-  { visemes: ['U', 'I'], weights: [0.38, 0.62] },
-  { visemes: ['I'] },
+/** Mouth shapes of the 21 Korean vowels, in the order all Unicode Hangul blocks share. */
+const KOREAN_VOWELS: ReadonlyArray<Pick<SyllableShape, 'visemes' | 'weights'>> = [
+  { visemes: ['A'] }, // ㅏ
+  { visemes: ['E'] }, // ㅐ
+  { visemes: ['I', 'A'], weights: Y_GLIDE }, // ㅑ
+  { visemes: ['I', 'E'], weights: Y_GLIDE }, // ㅒ
+  { visemes: ['O'] }, // ㅓ
+  { visemes: ['E'] }, // ㅔ
+  { visemes: ['I', 'O'], weights: Y_GLIDE }, // ㅕ
+  { visemes: ['I', 'E'], weights: Y_GLIDE }, // ㅖ
+  { visemes: ['O'] }, // ㅗ
+  { visemes: ['O', 'A'], weights: W_GLIDE }, // ㅘ
+  { visemes: ['O', 'E'], weights: W_GLIDE }, // ㅙ
+  { visemes: ['O', 'E'], weights: SLOW_GLIDE }, // ㅚ
+  { visemes: ['I', 'O'], weights: Y_GLIDE }, // ㅛ
+  { visemes: ['U'] }, // ㅜ
+  { visemes: ['U', 'O'], weights: W_GLIDE }, // ㅝ
+  { visemes: ['U', 'E'], weights: W_GLIDE }, // ㅞ
+  { visemes: ['U', 'I'], weights: SLOW_GLIDE }, // ㅟ
+  { visemes: ['I', 'U'], weights: Y_GLIDE }, // ㅠ
+  { visemes: ['U'] }, // ㅡ
+  { visemes: ['U', 'I'], weights: SLOW_GLIDE }, // ㅢ
+  { visemes: ['I'] }, // ㅣ
 ];
+/** Numbers of ㅁ, ㅂ, ㅃ and ㅍ among the 19 initials: the ones that close the lips. */
+const KOREAN_LIP_INITIALS: readonly number[] = [6, 7, 8, 17];
 
 const DIGIT_VISEMES: Record<string, Viseme[]> = {
   '0': ['I'],
@@ -418,49 +408,64 @@ function emitKana(b: TimelineBuilder, ch: string, charIndex: number, rate: numbe
   b.push('REST', 60 / rate, charIndex);
 }
 
-function hangulSyllableToVisemes(ch: string): SyllableShape {
-  const sIndex = ch.charCodeAt(0) - HANGUL_BASE;
-  const initial = Math.floor(sIndex / (HANGUL_JUNGSEONG_COUNT * HANGUL_JONGSEONG_COUNT));
-  const medial = Math.floor(
-    (sIndex % (HANGUL_JUNGSEONG_COUNT * HANGUL_JONGSEONG_COUNT)) / HANGUL_JONGSEONG_COUNT
-  );
-  const final = sIndex % HANGUL_JONGSEONG_COUNT;
-  const vowel = HANGUL_MEDIAL_SHAPES[medial] ?? { visemes: ['E'] as Viseme[] };
-  return {
-    visemes: vowel.visemes,
-    weights: vowel.weights,
-    bilabial: HANGUL_BILABIAL_INITIALS.has(initial) ? 'full' : 'none',
-    closed: HANGUL_CLOSED_FINALS.has(final),
-  };
+interface KoreanInitial {
+  /** Place among the 19 initials. */
+  number: number;
+  charIndex: number;
 }
 
-function emitHangulSyllable(b: TimelineBuilder, ch: string, charIndex: number, rate: number): void {
-  const shape = hangulSyllableToVisemes(ch);
+function emitKoreanSyllable(
+  b: TimelineBuilder,
+  vowel: number,
+  initial: number | undefined,
+  charIndex: number,
+  rate: number
+): void {
+  const closesLips = initial !== undefined && KOREAN_LIP_INITIALS.includes(initial);
+  const shape: SyllableShape = {
+    ...KOREAN_VOWELS[vowel],
+    bilabial: closesLips ? 'full' : 'none',
+    closed: false,
+  };
   emitSyllable(b, shape, charIndex, 185 / rate, 36 / rate);
 }
 
-function emitHangulJamo(b: TimelineBuilder, ch: string, charIndex: number, rate: number): void {
+/** A composed syllable, or a letter standing alone as in ㅋㅋㅋ and ㅠㅠ. */
+function emitHangul(b: TimelineBuilder, ch: string, charIndex: number, rate: number): void {
   const code = ch.charCodeAt(0);
-  if (code >= HANGUL_COMPAT_VOWEL_START && code <= HANGUL_COMPAT_VOWEL_END) {
-    const vowel = HANGUL_MEDIAL_SHAPES[code - HANGUL_COMPAT_VOWEL_START] ?? {
-      visemes: ['E'] as Viseme[],
+  if (code >= 0xac00) {
+    const withoutFinal = Math.floor((code - 0xac00) / 28);
+    emitKoreanSyllable(b, withoutFinal % 21, Math.floor(withoutFinal / 21), charIndex, rate);
+  } else if (code >= 0x314f) {
+    const shape: SyllableShape = {
+      ...KOREAN_VOWELS[code - 0x314f],
+      bilabial: 'none',
+      closed: false,
     };
-    emitSyllable(
-      b,
-      { visemes: vowel.visemes, weights: vowel.weights, bilabial: 'none', closed: false },
-      charIndex,
-      160 / rate,
-      20 / rate
-    );
-    return;
+    emitSyllable(b, shape, charIndex, 160 / rate, 20 / rate);
+  } else {
+    const shape: SyllableShape = { visemes: ['E'], bilabial: 'none', closed: false };
+    emitSyllable(b, shape, charIndex, 95 / rate, 15 / rate);
   }
-  emitSyllable(
-    b,
-    { visemes: ['E'], bilabial: 'none', closed: false },
-    charIndex,
-    95 / rate,
-    15 / rate
-  );
+}
+
+/**
+ * Reads one character of decomposed Hangul and returns the initial that waits for its vowel. The
+ * syllable is complete with the vowel: a final changes neither the shapes nor the timing.
+ */
+function readJamo(
+  b: TimelineBuilder,
+  ch: string,
+  charIndex: number,
+  waiting: KoreanInitial | null,
+  rate: number
+): KoreanInitial | null {
+  const code = ch.charCodeAt(0);
+  if (code <= 0x1112) return { number: code - 0x1100, charIndex };
+  if (code >= 0x1161 && code <= 0x1175) {
+    emitKoreanSyllable(b, code - 0x1161, waiting?.number, waiting?.charIndex ?? charIndex, rate);
+  }
+  return null;
 }
 
 function isVowelLetter(c: string, indexInWord: number): boolean {
@@ -542,8 +547,7 @@ export function buildVisemeTimelineSync(
   let utf16 = 0;
   let latinBuf = '';
   let latinStart = 0;
-  let nfdInitial = -1;
-  let nfdStartIdx = 0;
+  let koreanInitial: KoreanInitial | null = null;
 
   const flushLatin = (): void => {
     if (!latinBuf) return;
@@ -555,33 +559,12 @@ export function buildVisemeTimelineSync(
     const idx = utf16;
     utf16 += ch.length;
 
-    if (HANGUL_NFD_RE.test(ch)) {
+    if (JAMO_RE.test(ch)) {
       flushLatin();
-      const code = ch.charCodeAt(0);
-      if (code >= HANGUL_NFD_L_START && code <= HANGUL_NFD_L_END) {
-        nfdInitial = code - HANGUL_NFD_L_START;
-        nfdStartIdx = idx;
-      } else if (code >= HANGUL_NFD_V_START && code <= HANGUL_NFD_V_END) {
-        const vowel = HANGUL_MEDIAL_SHAPES[code - HANGUL_NFD_V_START] ?? {
-          visemes: ['E'] as Viseme[],
-        };
-        const bilabial =
-          nfdInitial >= 0 && HANGUL_BILABIAL_INITIALS.has(nfdInitial) ? 'full' : 'none';
-        const startIdx = nfdInitial >= 0 ? nfdStartIdx : idx;
-        nfdInitial = -1;
-        emitSyllable(
-          b,
-          { visemes: vowel.visemes, weights: vowel.weights, bilabial, closed: false },
-          startIdx,
-          185 / safeRate,
-          36 / safeRate
-        );
-      } else {
-        nfdInitial = -1;
-      }
+      koreanInitial = readJamo(b, ch, idx, koreanInitial, safeRate);
       continue;
     }
-    nfdInitial = -1;
+    koreanInitial = null;
 
     if (LATIN_RE.test(ch)) {
       if (!latinBuf) latinStart = idx;
@@ -601,10 +584,8 @@ export function buildVisemeTimelineSync(
       );
     } else if (KANA_RE.test(ch)) {
       emitKana(b, ch, idx, safeRate);
-    } else if (HANGUL_SYLLABLE_RE.test(ch)) {
-      emitHangulSyllable(b, ch, idx, safeRate);
-    } else if (HANGUL_JAMO_RE.test(ch)) {
-      emitHangulJamo(b, ch, idx, safeRate);
+    } else if (HANGUL_RE.test(ch)) {
+      emitHangul(b, ch, idx, safeRate);
     } else if (DIGIT_RE.test(ch)) {
       emitSyllable(
         b,

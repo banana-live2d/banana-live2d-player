@@ -8,6 +8,7 @@ import {
   createLiveFormantTracker,
   extractLiveFormantCuesInto,
 } from '../src/engine/audioLipSync.ts';
+import { createMic } from './helpers/fakeMic.ts';
 
 // Deterministic synthetic spectra and mic windows.
 const SHAPES = {
@@ -51,16 +52,9 @@ function makeSpectrum(bins, sampleRate, shape, seed) {
   return out;
 }
 
-function makeTimeDomain(len, frame, amp) {
-  const out = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    const t = (frame * 800 + i) / 48000;
-    const v =
-      0.03 + amp * Math.sin(2 * Math.PI * 140 * t) + amp * 0.3 * Math.sin(2 * Math.PI * 420 * t);
-    out[i] = Math.max(0, Math.min(255, Math.round(128 + v * 128)));
-  }
-  return out;
-}
+/** A 140 Hz voice with one overtone, on a small constant offset. */
+const voice = (amp) => (t) =>
+  0.03 + amp * (Math.sin(2 * Math.PI * 140 * t) + 0.3 * Math.sin(2 * Math.PI * 420 * t));
 
 // 50-frame mic script: rising speech across vowels, a sibilant, a quiet tail, then a suspended
 // context (decay path), then running again.
@@ -71,51 +65,18 @@ const MIC_SCRIPT = Array.from({ length: 50 }, (_, k) => ({
   dtSec: 1 / 60,
 }));
 
-function createMicAnalyzer() {
-  const mic = { frame: 0, state: 'running' };
-  class MockAudioContext {
-    sampleRate = 48000;
-    get state() {
-      return mic.state;
+/** Fills a spectrum the way an AnalyserNode does: smoothed once per read, on linear magnitudes. */
+function smoothedSpectrum(currentFrame) {
+  const magnitudes = new Float32Array(512);
+  return function fill(bins) {
+    const frame = currentFrame();
+    const fresh = makeSpectrum(bins.length, 48000, MIC_SCRIPT[frame].shape, frame);
+    const keep = this.smoothingTimeConstant;
+    for (const i of bins.keys()) {
+      magnitudes[i] = keep * magnitudes[i] + (1 - keep) * 10 ** (fresh[i] / 20);
+      bins[i] = 20 * Math.log10(magnitudes[i]);
     }
-    resume() {
-      return Promise.resolve();
-    }
-    close() {
-      mic.state = 'closed';
-      return Promise.resolve();
-    }
-    createMediaStreamSource() {
-      return { connect() {}, disconnect() {} };
-    }
-    createAnalyser() {
-      return {
-        fftSize: 2048,
-        frequencyBinCount: 512,
-        smoothingTimeConstant: 0.8,
-        mag: new Float32Array(512),
-        disconnect() {},
-        getByteTimeDomainData(buf) {
-          buf.set(makeTimeDomain(buf.length, mic.frame, MIC_SCRIPT[mic.frame].amp));
-        },
-        // Web Audio smoothing: once per read, on linear magnitudes.
-        getFloatFrequencyData(buf) {
-          const raw = makeSpectrum(buf.length, 48000, MIC_SCRIPT[mic.frame].shape, mic.frame);
-          const k = this.smoothingTimeConstant;
-          for (let i = 0; i < buf.length; i++) {
-            this.mag[i] = k * this.mag[i] + (1 - k) * 10 ** (raw[i] / 20);
-            buf[i] = this.mag[i] > 0 ? 20 * Math.log10(this.mag[i]) : -Infinity;
-          }
-        },
-      };
-    }
-  }
-  const track = { stop() {}, addEventListener() {} };
-  const analyzer = new AudioLipSyncAnalyzer({
-    audioContextCtor: MockAudioContext,
-    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
-  });
-  return { analyzer, mic };
+  };
 }
 
 test('extractLiveFormantCuesInto overwrites stale output and stays silent without a spectrum', () => {
@@ -149,43 +110,46 @@ test('extractLiveFormantCuesInto overwrites stale output and stays silent withou
   }
 });
 
+/** Lets `sample` read every frame of the script from a newly started analyzer. */
 async function runMicScript(sample) {
-  const { analyzer, mic } = createMicAnalyzer();
+  let frame = 0;
+  const mic = createMic({ spectrum: smoothedSpectrum(() => frame) });
+  const analyzer = new AudioLipSyncAnalyzer(mic.wiring);
   await analyzer.start();
-  const frames = [];
-  for (mic.frame = 0; mic.frame < MIC_SCRIPT.length; mic.frame++) {
-    const step = MIC_SCRIPT[mic.frame];
-    mic.state = step.state;
-    frames.push(sample(analyzer, { dtSec: step.dtSec, smoothing: 0.35, sensitivity: 1.2 }));
+  const samples = [];
+  for (const { amp, state, dtSec } of MIC_SCRIPT) {
+    mic.time = frame / 60;
+    mic.hears = voice(amp);
+    mic.contextState = state;
+    samples.push(sample(analyzer, { dtSec, smoothing: 0.35, sensitivity: 1.2 }));
+    frame += 1;
   }
   analyzer.stop();
-  return frames;
+  return samples;
 }
 
-test('getMouthStateInto writes the mic frame sequence through a single reused frame', async () => {
-  const { analyzer } = createMicAnalyzer();
-  const out = createAudioLipSyncFrame();
-  Object.assign(out, { open: 1, form: 1, funnel: 1, pucker: 1, activity: 1 });
-  assert.equal(analyzer.getMouthStateInto(out, { dtSec: 1 / 60 }), out);
-  assert.deepEqual(out, { open: 0, form: 0, funnel: 0, pucker: 0, activity: 0 });
+test('getMouthStateInto clears the frame it is given while the microphone is off', () => {
+  const frame = { open: 1, form: 1, funnel: 1, pucker: 1, activity: 1 };
+  const analyzer = new AudioLipSyncAnalyzer(createMic().wiring);
+  assert.equal(analyzer.getMouthStateInto(frame, { dtSec: 1 / 60 }), frame);
+  assert.deepEqual(frame, createAudioLipSyncFrame());
+});
 
-  const reused = createAudioLipSyncFrame();
-  const viaReused = await runMicScript((a, options) => {
-    assert.equal(a.getMouthStateInto(reused, options), reused);
-    return { ...reused };
-  });
-  const viaFresh = await runMicScript((a, options) =>
-    a.getMouthStateInto(createAudioLipSyncFrame(), options)
+test('getMouthStateInto gives the same frames in one reused object as in new ones', async () => {
+  const shared = createAudioLipSyncFrame();
+  const reused = await runMicScript((analyzer, options) =>
+    structuredClone(analyzer.getMouthStateInto(shared, options))
   );
-  assert.deepEqual(viaReused, viaFresh);
-  assert.ok(
-    viaReused.some((f) => f.open > 0.3 && f.activity === 1),
-    'script opens the mouth'
+  const separate = await runMicScript((analyzer, options) =>
+    analyzer.getMouthStateInto(createAudioLipSyncFrame(), options)
   );
-  assert.ok(
-    viaReused.slice(45, 47).every((f) => f.open === 0),
-    'suspended context closes the mouth'
-  );
+  assert.deepEqual(reused, separate);
+
+  // The script does speak, and a suspended context closes the mouth.
+  assert.ok(reused.some(({ open, activity }) => open > 0.3 && activity === 1));
+  assert.ok(reused.some(({ form, funnel }) => form !== 0 && funnel !== 0));
+  const suspended = reused.filter((_, i) => MIC_SCRIPT[i].state === 'suspended');
+  assert.deepEqual(new Set(suspended.slice(-2).map(({ open }) => open)), new Set([0]));
 });
 
 test('getMouthOpen follows the same envelope as getMouthStateInto', async () => {

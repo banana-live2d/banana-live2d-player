@@ -97,43 +97,100 @@ const VTS_EYE_SPEC = Object.freeze({
   maxDiffY: 0.25,
 });
 
+/** `value` within [lo, hi]. NaN and infinities give 0, or `lo` where 0 is out of range. */
 function clamp(value: number, lo: number, hi: number): number {
-  if (!Number.isFinite(value)) return lo <= 0 && hi >= 0 ? 0 : lo;
-  const bounded = value < lo ? lo : value > hi ? hi : value;
-  return bounded === 0 ? 0 : bounded;
+  if (!Number.isFinite(value)) return lo > 0 || hi < 0 ? lo : 0;
+  // Adding 0 turns -0 into 0.
+  return Math.min(hi, Math.max(lo, value)) + 0;
 }
 
-type IPhoneBridgeStatusWithSeq = IPhoneBridgeStatus & { statusSeq?: number };
+/** The server numbers its status changes; the number stays out of the public type. */
+type NumberedStatus = IPhoneBridgeStatus & { statusSeq?: number };
 
-interface IPhoneTrackerRuntimeState {
-  probeSeq: number;
-  statusSeq: number | null;
-  needsReprobeOnOpen: boolean;
-}
+/** `EventSource.CLOSED`: the browser gave up on the stream and will not reconnect. */
+const STREAM_CLOSED = 2;
+const HOTKEY_REPEAT_MS = 450;
+const PACKET_FRESH_MS = 1500;
 
-const iphoneRuntimeStates = new WeakMap<IPhoneVtsTracker, IPhoneTrackerRuntimeState>();
+/** Decides which news about the bridge is still news. One per tracker, beside the class. */
+class BridgeOrder {
+  /** Set when a new stream must ask for the status itself once it is open. */
+  askOnOpen = false;
+  private probe = 0;
+  private highestSeq: number | null = null;
 
-function getIphoneRuntimeState(tracker: IPhoneVtsTracker): IPhoneTrackerRuntimeState {
-  let state = iphoneRuntimeStates.get(tracker);
-  if (!state) {
-    state = { probeSeq: 0, statusSeq: null, needsReprobeOnOpen: false };
-    iphoneRuntimeStates.set(tracker, state);
+  /** Outdates every running status probe; returns the number for a new one. */
+  outdateProbes(): number {
+    this.probe += 1;
+    return this.probe;
   }
-  return state;
-}
 
-function acceptStatusSeq(
-  state: IPhoneTrackerRuntimeState,
-  status: IPhoneBridgeStatusWithSeq
-): boolean {
-  if (typeof status.statusSeq !== 'number' || !Number.isFinite(status.statusSeq)) {
+  isLatestProbe(probe: number): boolean {
+    return probe === this.probe;
+  }
+
+  /** Whether the server sent something newer than this status before. */
+  isSuperseded({ statusSeq }: NumberedStatus): boolean {
+    return this.highestSeq !== null && Number.isFinite(statusSeq) && statusSeq! < this.highestSeq;
+  }
+
+  /** Takes note of a status, unless it is superseded. */
+  admit(status: NumberedStatus): boolean {
+    if (this.isSuperseded(status)) return false;
+    if (Number.isFinite(status.statusSeq)) this.highestSeq = status.statusSeq!;
     return true;
   }
-  if (state.statusSeq !== null && status.statusSeq < state.statusSeq) {
-    return false;
+
+  /** A restarted server counts from the beginning. */
+  forgetServer(): void {
+    this.highestSeq = null;
   }
-  state.statusSeq = status.statusSeq;
-  return true;
+}
+
+const bridgeOrders = new WeakMap<IPhoneVtsTracker, BridgeOrder>();
+
+function bridgeOrderOf(tracker: IPhoneVtsTracker): BridgeOrder {
+  let order = bridgeOrders.get(tracker);
+  if (!order) bridgeOrders.set(tracker, (order = new BridgeOrder()));
+  return order;
+}
+
+/** A static host answers unknown paths with its HTML page, so the content type tells the bridge apart. */
+function isJsonAnswer(res: Response): boolean {
+  return (res.headers.get('content-type') ?? '').includes('application/json');
+}
+
+function postJson(path: string, body: unknown): Promise<Response> {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function fetchBridgeStatus(): Promise<NumberedStatus | null> {
+  try {
+    const res = await fetch('/api/iphone/status', { cache: 'no-store' });
+    if (!res.ok || !isJsonAnswer(res)) return null;
+    const body = await res.json();
+    return typeof body?.connected === 'boolean' ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPhoneLive(
+  status: IPhoneBridgeStatus,
+  packet: IPhoneRawPacket | null,
+  packetMs: number,
+  now: number
+): boolean {
+  return status.connected && packet !== null && now - packetMs < PACKET_FRESH_MS;
+}
+
+/** The status with the phone gone; addresses and the last error stay. */
+function offline(status: IPhoneBridgeStatus): IPhoneBridgeStatus {
+  return { ...status, connected: false, receiving: false, pps: 0 };
 }
 
 function mix(from: number, to: number, alpha: number): number {
@@ -468,51 +525,21 @@ export class IPhoneVtsTracker {
    * Returns null silently on static-only hosts (e.g. Cloudflare Workers).
    */
   public async probeBridge(): Promise<IPhoneBridgeStatus | null> {
-    if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
-    const state = getIphoneRuntimeState(this);
-    const seq = this.requestSeq;
-    const probeSeq = ++state.probeSeq;
-    try {
-      const res = await fetch('/api/iphone/status', { cache: 'no-store' });
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
-        if (seq === this.requestSeq && probeSeq === state.probeSeq) {
-          this.bridgeAvailable = false;
-        }
-        return null;
-      }
-      const data = (await res.json()) as IPhoneBridgeStatusWithSeq;
-      if (typeof data.connected !== 'boolean') {
-        if (seq === this.requestSeq && probeSeq === state.probeSeq) {
-          this.bridgeAvailable = false;
-        }
-        return null;
-      }
-      if (seq !== this.requestSeq || probeSeq !== state.probeSeq) {
-        return this.status;
-      }
-      this.bridgeAvailable = true;
-      if (
-        this.pendingDisconnects > 0 &&
-        this.latestDisconnectSeq === this.requestSeq &&
-        data.connected
-      ) {
-        return this.status;
-      }
-      if (!acceptStatusSeq(state, data)) {
-        return this.status;
-      }
-      this.status = data;
-      if (!data.connected) {
-        this.resetLiveState();
-      }
-      return data;
-    } catch {
-      if (seq === this.requestSeq && probeSeq === state.probeSeq) {
-        this.bridgeAvailable = false;
-      }
-      return null;
-    }
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return null;
+    const order = bridgeOrderOf(this);
+    const intent = this.requestSeq;
+    const probe = order.outdateProbes();
+
+    const found = await fetchBridgeStatus();
+    if (intent !== this.requestSeq || !order.isLatestProbe(probe)) return found && this.status;
+
+    this.bridgeAvailable = found !== null;
+    if (!found) return null;
+    const disconnecting = this.pendingDisconnects > 0 && intent === this.latestDisconnectSeq;
+    if ((disconnecting && found.connected) || !order.admit(found)) return this.status;
+    this.status = found;
+    if (!found.connected) this.resetLiveState();
+    return found;
   }
 
   public isBridgeAvailable(): boolean {
@@ -524,105 +551,78 @@ export class IPhoneVtsTracker {
     this.streamCallbacks = callbacks;
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
 
-    const state = getIphoneRuntimeState(this);
-    const es = new EventSource('/api/iphone/stream');
-    this.es = es;
+    const order = bridgeOrderOf(this);
+    const stream = new EventSource('/api/iphone/stream');
+    this.es = stream;
 
-    es.addEventListener('open', () => {
-      if (this.es !== es || !state.needsReprobeOnOpen) return;
-      state.needsReprobeOnOpen = false;
-      void this.probeBridge().then((st) => {
-        if (st && this.es === es) {
-          callbacks.onStatus?.(st);
+    const onMessage = <T>(type: string, take: (data: T) => void): void => {
+      stream.addEventListener(type, (event) => {
+        if (this.es !== stream) return;
+        try {
+          take(JSON.parse((event as MessageEvent<string>).data) as T);
+        } catch {
+          // One bad event must not end the stream.
         }
+      });
+    };
+
+    onMessage<NumberedStatus>('status', (next) => {
+      this.bridgeAvailable = true;
+      // Until the server has answered a disconnect it may still report the old link.
+      const disconnecting =
+        this.pendingDisconnects > 0 && this.requestSeq === this.latestDisconnectSeq;
+      if ((disconnecting && next.connected) || !order.admit(next)) return;
+      order.outdateProbes();
+      this.status = next;
+      if (!next.connected) this.resetLiveState();
+      callbacks.onStatus?.(next);
+    });
+
+    onMessage<SharedStudioControl>('control', (control) => callbacks.onControl?.(control));
+
+    onMessage<IPhoneRawPacket>('tracking', (packet) => {
+      if (!this.status.connected) return;
+      const { hotkey } = packet;
+      const now = performance.now();
+      this.latestPacket = packet;
+      this.lastPacketMs = now;
+      if (!this.status.receiving) this.status = { ...this.status, receiving: true };
+
+      if (hotkey === -1) {
+        this.lastHotkey = -1;
+      } else if (hotkey >= 1 && hotkey <= 8) {
+        // The phone repeats a held key in every packet.
+        const held = hotkey === this.lastHotkey && now - this.lastHotkeyMs <= HOTKEY_REPEAT_MS;
+        if (held) return;
+        this.lastHotkey = hotkey;
+        this.lastHotkeyMs = now;
+        callbacks.onHotkey?.(hotkey);
+      }
+    });
+
+    stream.addEventListener('open', () => {
+      if (this.es !== stream || !order.askOnOpen) return;
+      order.askOnOpen = false;
+      void this.probeBridge().then((status) => {
+        if (status && this.es === stream) callbacks.onStatus?.(status);
       });
     });
 
-    es.addEventListener('status', (ev) => {
-      if (this.es !== es) return;
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as IPhoneBridgeStatusWithSeq;
-        this.bridgeAvailable = true;
-        if (
-          this.pendingDisconnects > 0 &&
-          this.latestDisconnectSeq === this.requestSeq &&
-          parsed.connected
-        ) {
-          return;
-        }
-        if (!acceptStatusSeq(state, parsed)) {
-          return;
-        }
-        state.probeSeq += 1;
-        this.status = parsed;
-        if (!parsed.connected) {
-          this.resetLiveState();
-        }
-        callbacks.onStatus?.(parsed);
-      } catch {
-        // ignore parse errors
-      }
-    });
-
-    es.addEventListener('control', (ev) => {
-      if (this.es !== es) return;
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as SharedStudioControl;
-        callbacks.onControl?.(parsed);
-      } catch {
-        // ignore parse errors
-      }
-    });
-
-    es.addEventListener('tracking', (ev) => {
-      if (this.es !== es || !this.status.connected) return;
-      try {
-        const pkt = JSON.parse((ev as MessageEvent).data) as IPhoneRawPacket;
-        this.latestPacket = pkt;
-        this.lastPacketMs = performance.now();
-        if (!this.status.receiving) {
-          this.status = { ...this.status, receiving: true };
-        }
-        if (pkt.hotkey >= 1 && pkt.hotkey <= 8) {
-          const now = performance.now();
-          if (pkt.hotkey !== this.lastHotkey || now - this.lastHotkeyMs > 450) {
-            this.lastHotkey = pkt.hotkey;
-            this.lastHotkeyMs = now;
-            callbacks.onHotkey?.(pkt.hotkey);
-          }
-        } else if (pkt.hotkey === -1) {
-          this.lastHotkey = -1;
-        }
-      } catch {
-        // ignore parse errors
-      }
-    });
-
-    es.addEventListener('error', () => {
-      if (this.es !== es) return;
-      state.probeSeq += 1;
-      state.needsReprobeOnOpen = true;
-      const wasActive =
-        this.status.connected ||
-        this.status.receiving ||
-        this.status.pps !== 0 ||
-        this.status.lastError !== null ||
-        this.latestPacket !== null;
+    stream.addEventListener('error', () => {
+      if (this.es !== stream) return;
+      const { connected, receiving, pps, lastError } = this.status;
+      const hadNews = connected || receiving || pps || lastError || this.latestPacket;
+      order.outdateProbes();
+      order.askOnOpen = true;
       this.resetLiveState();
-      if (es.readyState === 2) {
-        state.statusSeq = null;
+      if (stream.readyState === STREAM_CLOSED) {
+        order.forgetServer();
         this.bridgeAvailable = false;
       }
-      if (wasActive) {
-        this.status = {
-          ...this.status,
-          connected: false,
-          receiving: false,
-          pps: 0,
-          lastError: null,
-        };
-        callbacks.onStatus?.(this.status);
-      }
+      // The browser retries every few seconds and fails each time: tell the host only once.
+      if (!hadNews) return;
+      this.status = { ...offline(this.status), lastError: null };
+      callbacks.onStatus?.(this.status);
     });
   }
 
@@ -632,119 +632,78 @@ export class IPhoneVtsTracker {
     this.lastPacketMs = 0;
     this.lastHotkey = -1;
     this.filters.clear();
+    // The host may still hold the old object.
     this.smoothed = {};
     this.hasPoseSample = false;
     this.lastRawPose = { ...this.calibration };
   }
 
   public unsubscribe(): void {
-    const state = getIphoneRuntimeState(this);
-    this.requestSeq += 1;
-    state.probeSeq += 1;
-    state.statusSeq = null;
-    state.needsReprobeOnOpen = false;
+    const order = bridgeOrderOf(this);
+    this.requestSeq++;
+    order.outdateProbes();
+    order.forgetServer();
+    order.askOnOpen = false;
     this.streamCallbacks = null;
-    if (this.es) {
-      this.es.close();
-      this.es = null;
-    }
-    this.status = {
-      ...this.status,
-      connected: false,
-      receiving: false,
-      pps: 0,
-    };
+    this.es?.close();
+    this.es = null;
+    this.status = offline(this.status);
     this.resetLiveState();
   }
 
   public async connectPhone(ip: string, port = 21412): Promise<IPhoneBridgeStatus> {
-    const state = getIphoneRuntimeState(this);
-    const seq = ++this.requestSeq;
-    state.probeSeq += 1;
-    const res = await fetch('/api/iphone/connect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ip: ip.trim(), port }),
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      if (seq !== this.requestSeq) {
-        return this.status;
-      }
-      throw new Error('BRIDGE_UNAVAILABLE');
+    const order = bridgeOrderOf(this);
+    const intent = ++this.requestSeq;
+    order.outdateProbes();
+
+    const res = await postJson('/api/iphone/connect', { ip: ip.trim(), port });
+    const isBridge = isJsonAnswer(res);
+    const answer: { ok?: boolean; status?: NumberedStatus; error?: string } | null = isBridge
+      ? await res.json()
+      : null;
+    if (intent !== this.requestSeq) return this.status;
+    if (!isBridge) throw new Error('BRIDGE_UNAVAILABLE');
+    if (!res.ok || !answer?.ok || !answer.status) {
+      throw new Error(answer?.error || 'CONNECT_FAILED');
     }
-    const data = (await res.json()) as {
-      ok: boolean;
-      status?: IPhoneBridgeStatusWithSeq;
-      error?: string;
-    };
-    if (!res.ok || !data.ok || !data.status) {
-      if (seq !== this.requestSeq) {
-        return this.status;
-      }
-      throw new Error(data.error || 'CONNECT_FAILED');
+
+    const next = answer.status;
+    if (order.isSuperseded(next)) return this.status;
+    const callbacks = this.streamCallbacks;
+    if (callbacks && (!this.es || this.es.readyState === STREAM_CLOSED)) {
+      this.subscribe(callbacks);
+      order.askOnOpen = true;
     }
-    if (seq !== this.requestSeq) {
-      return this.status;
-    }
-    const incomingSeq = data.status.statusSeq;
-    if (
-      typeof incomingSeq === 'number' &&
-      Number.isFinite(incomingSeq) &&
-      state.statusSeq !== null &&
-      incomingSeq < state.statusSeq
-    ) {
-      return this.status;
-    }
-    if (this.streamCallbacks && (!this.es || this.es.readyState === 2)) {
-      this.subscribe(this.streamCallbacks);
-      state.needsReprobeOnOpen = true;
-    }
-    acceptStatusSeq(state, data.status);
-    state.probeSeq += 1;
+    // Only now: subscribing forgets how far the server had counted.
+    order.admit(next);
+    order.outdateProbes();
     this.resetLiveState();
     this.bridgeAvailable = true;
-    this.status = data.status;
-    return data.status;
+    this.status = next;
+    return next;
   }
 
   public async disconnectPhone(): Promise<IPhoneBridgeStatus> {
-    const state = getIphoneRuntimeState(this);
-    const seq = ++this.requestSeq;
-    state.probeSeq += 1;
-    const disconnectedStatus: IPhoneBridgeStatus = {
-      ...this.status,
-      connected: false,
-      receiving: false,
-      pps: 0,
-      lastError: null,
-    };
-    this.latestDisconnectSeq = seq;
+    const order = bridgeOrderOf(this);
+    const intent = ++this.requestSeq;
+    this.latestDisconnectSeq = intent;
     this.pendingDisconnects++;
+    order.outdateProbes();
     this.resetLiveState();
-    this.status = disconnectedStatus;
+    this.status = { ...offline(this.status), lastError: null };
+
     try {
       const res = await fetch('/api/iphone/disconnect', { method: 'POST' });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as { ok: boolean; status?: IPhoneBridgeStatusWithSeq };
-        if (seq === this.requestSeq && data.ok && data.status) {
-          if (acceptStatusSeq(state, data.status)) {
-            state.probeSeq += 1;
-            this.resetLiveState();
-            this.status = {
-              ...data.status,
-              connected: false,
-              receiving: false,
-              pps: 0,
-            };
-          }
-        }
+      const answer: { ok?: boolean; status?: NumberedStatus } | null =
+        res.ok && isJsonAnswer(res) ? await res.json() : null;
+      const next = answer?.ok ? answer.status : undefined;
+      if (next && intent === this.requestSeq && order.admit(next)) {
+        order.outdateProbes();
+        this.resetLiveState();
+        this.status = offline(next);
       }
     } catch {
-      if (seq === this.requestSeq) {
-        this.bridgeAvailable = false;
-      }
+      if (intent === this.requestSeq) this.bridgeAvailable = false;
     } finally {
       this.pendingDisconnects--;
     }
@@ -754,31 +713,23 @@ export class IPhoneVtsTracker {
   public async pushControl(patch: Partial<SharedStudioControl>): Promise<void> {
     if (!this.bridgeAvailable) return;
     try {
-      await fetch('/api/iphone/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
+      await postJson('/api/iphone/control', patch);
     } catch {
-      // ignore if local bridge server is stopped
+      // Best effort: the host has nothing to do about a failure.
     }
   }
 
   public calibrateNeutral(): void {
     if (!this.hasPoseSample) return;
     this.calibration = { ...this.lastRawPose };
-    // Anchor blink-freeze holds to calibrated neutral (0, 0) so remaining closed frames right after
-    // clicking Calibrate mid-blink stay centered instead of snapping to the occluded eye spike.
+    // Calibrated in a blink, the eyes look straight ahead until they open, not where a reading
+    // through the closed lid points.
     this.lastOpenVtsL = { x: 0, y: 0 };
     this.lastOpenVtsR = { x: 0, y: 0 };
   }
 
   public isReceiving(): boolean {
-    return (
-      this.status.connected &&
-      this.latestPacket !== null &&
-      performance.now() - this.lastPacketMs < 1500
-    );
+    return isPhoneLive(this.status, this.latestPacket, this.lastPacketMs, performance.now());
   }
 
   public getStatus(): IPhoneBridgeStatus {
@@ -790,16 +741,14 @@ export class IPhoneVtsTracker {
     telemetry: TrackingTelemetry;
   } {
     const now = performance.now();
-    const fresh =
-      this.status.connected && this.latestPacket !== null && now - this.lastPacketMs < 1500;
-    const active = this.status.connected;
-
-    if (!fresh || !this.latestPacket || !this.latestPacket.faceFound) {
+    const live = isPhoneLive(this.status, this.latestPacket, this.lastPacketMs, now);
+    if (!live || !this.latestPacket?.faceFound) {
+      // Filters and the step clock stay, so a face lost for a moment carries on smoothly.
       return {
         params: null,
         telemetry: {
-          active,
-          fps: fresh ? this.status.pps || this.latestPacket?.pps || 60 : 0,
+          active: this.status.connected,
+          fps: live ? this.status.pps || this.latestPacket?.pps || 60 : 0,
           faceDetected: false,
           confidence: 0,
           headYaw: 0,
