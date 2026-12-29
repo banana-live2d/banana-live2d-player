@@ -1,395 +1,262 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebcamFaceTracker, createDefaultTrackingConfig } from '../src/tracking.ts';
+import { openPromise } from './helpers/fakePage.ts';
 import {
-  WebcamFaceTracker,
-  createDefaultTrackingConfig,
-  type TrackingTelemetry,
-} from '../src/tracking.ts';
+  FakeVideo,
+  faceModel,
+  faceResult,
+  headMatrix,
+  noFace,
+  plugInCamera,
+  type FrameSignal,
+} from './helpers/fakeWebcam.ts';
 
-function createIdentityMatrix(): Float32Array {
-  return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -40, 1]);
+vi.mock('@mediapipe/tasks-vision', () => import('./helpers/fakeWebcam.ts'));
+
+const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
+const straight = () => faceResult();
+const turned = () => faceResult(headMatrix({ yaw: 16, pitch: -12, at: [3, 1, -45] }));
+
+/** Draws one screen frame, first letting the camera deliver a picture of what `sees` returns. */
+function film(tracker: WebcamFaceTracker, video: FakeVideo, sees: () => unknown) {
+  faceModel.sees = sees;
+  video.showFrame();
+  return tracker.step(config);
 }
 
-function createTurnedMatrix(): Float32Array {
-  const rad = Math.PI / 180;
-  const x = -15 * rad;
-  const y = -20 * rad;
-  const cx = Math.cos(x);
-  const sx = Math.sin(x);
-  const cy = Math.cos(y);
-  const sy = Math.sin(y);
-  return new Float32Array([
-    cy,
-    0,
-    -sy,
-    0,
-    sy * sx,
-    cx,
-    cy * sx,
-    0,
-    sy * cx,
-    -sx,
-    cy * cx,
-    0,
-    0,
-    0,
-    -40,
-    1,
-  ]);
-}
-
-function createDetectionResult(matrix: Float32Array | number[] | null = createTurnedMatrix()) {
-  return {
-    faceLandmarks: matrix ? [[{ x: 0.5, y: 0.5, z: 0 }]] : [],
-    faceBlendshapes: [{ categories: [] }],
-    facialTransformationMatrixes: matrix ? [{ rows: 4, columns: 4, data: matrix }] : [],
-  };
-}
-
-interface FakeDocument {
-  hidden: boolean;
-  addEventListener: (type: string, fn: () => void) => void;
-  removeEventListener: (type: string, fn: () => void) => void;
-  dispatch: (type: string) => void;
-  listenerCount: (type: string) => number;
-}
-
-function createFakeDocument(hidden = false): FakeDocument {
-  const listeners = new Map<string, Set<() => void>>();
-  return {
-    hidden,
-    addEventListener(type, fn) {
-      let set = listeners.get(type);
-      if (!set) {
-        set = new Set();
-        listeners.set(type, set);
-      }
-      set.add(fn);
-    },
-    removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatch(type) {
-      for (const fn of Array.from(listeners.get(type) ?? [])) fn();
-    },
-    listenerCount(type) {
-      return listeners.get(type)?.size ?? 0;
-    },
-  };
-}
-
-interface FakeRvfcVideo {
-  readyState: number;
-  videoWidth: number;
-  videoHeight: number;
-  currentTime: number;
-  paused: boolean;
-  srcObject: unknown;
-  ownerDocument: FakeDocument;
-  playCalls: number;
-  playImpl?: () => Promise<void>;
-  play: () => Promise<void>;
-  requestVideoFrameCallback: (cb: VideoFrameRequestCallback) => number;
-  cancelVideoFrameCallback: (id: number) => void;
-  emitFrame: () => void;
-  pendingCount: () => number;
-}
-
-function createRvfcVideo(doc = createFakeDocument(false)): FakeRvfcVideo {
-  let nextId = 1;
-  const pending = new Map<number, VideoFrameRequestCallback>();
-  const video: FakeRvfcVideo = {
-    readyState: 4,
-    videoWidth: 640,
-    videoHeight: 480,
-    currentTime: 0,
-    paused: false,
-    srcObject: null,
-    ownerDocument: doc,
-    playCalls: 0,
-    async play() {
-      video.playCalls += 1;
-      video.paused = false;
-      if (video.playImpl) await video.playImpl();
-    },
-    requestVideoFrameCallback(cb) {
-      const id = nextId++;
-      pending.set(id, cb);
-      return id;
-    },
-    cancelVideoFrameCallback(id) {
-      pending.delete(id);
-    },
-    emitFrame() {
-      const entries = Array.from(pending.entries());
-      pending.clear();
-      for (const [, cb] of entries) {
-        cb(performance.now(), {
-          presentedFrames: 1,
-          mediaTime: video.currentTime,
-        } as VideoFrameCallbackMetadata);
-      }
-    },
-    pendingCount() {
-      return pending.size;
-    },
-  };
-  return video;
-}
-
-function createTimeCamera() {
+async function startTracking(signal: FrameSignal) {
+  const camera = plugInCamera();
+  const video = new FakeVideo(signal);
   const tracker = new WebcamFaceTracker();
-  const video = { currentTime: 100, readyState: 4, videoWidth: 640, videoHeight: 480 };
-  const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-  const raw = tracker as unknown as Record<string, unknown>;
-  raw.running = true;
-  raw.video = video;
-  function step(time: number, matrix: Float32Array | number[] | null = createTurnedMatrix()) {
-    video.currentTime = time;
-    raw.landmarker = {
-      detectForVideo: () => createDetectionResult(matrix),
-    };
-    return tracker.step(config, { petEyeCompensation: true });
-  }
-  return { tracker, raw, video, config, step };
+  await tracker.start(video.element);
+  return { camera, video, tracker };
 }
 
-describe('WebcamFaceTracker resilience, calibration, and lifecycle', () => {
-  it('discardCachedFrame drops stale frames during active tracking and camera startup', () => {
-    for (const started of [false, true]) {
-      const { tracker, raw, video, step } = createTimeCamera();
-      raw.running = started;
-      if (started) expect(step(100).telemetry.faceDetected).toBe(true);
+beforeEach(() => faceModel.reset());
+afterEach(() => vi.unstubAllGlobals());
 
-      video.currentTime = 101;
+describe.each<FrameSignal>(['frame callback', 'playback time'])(
+  'webcam tracker told of new frames by %s',
+  (signal) => {
+    it('shows nothing after discardCachedFrame() until the camera delivers a newer frame', async () => {
+      const { tracker, video } = await startTracking(signal);
+      expect(film(tracker, video, turned).params).not.toBeNull();
+
+      video.showFrame();
       tracker.discardCachedFrame();
-      raw.running = true;
-
+      const idle = { params: null, telemetry: { active: false, faceDetected: false } };
+      expect(tracker.step(config)).toMatchObject(idle);
+      // A moment without a decoded picture does not make the discarded frame new again.
       video.readyState = 0;
-      step(101);
+      expect(tracker.step(config)).toMatchObject(idle);
       video.readyState = 4;
+      expect(tracker.step(config)).toMatchObject(idle);
+      expect(faceModel.analysed).toHaveLength(1);
 
-      const frozen = step(101);
-      expect(frozen.params).toBeNull();
-      expect(frozen.telemetry.active).toBe(false);
-      expect(frozen.telemetry.faceDetected).toBe(false);
-
-      expect(step(102).telemetry.faceDetected).toBe(true);
-    }
-  });
-
-  it('calibrateOnNextPose confirms only the latest request on a fresh valid matrix and clears filters', () => {
-    const { tracker, video, step } = createTimeCamera();
-    const confirmations: number[] = [];
-
-    expect(step(100).telemetry.headYaw).not.toBe(0);
-    tracker.discardCachedFrame();
-    tracker.calibrateOnNextPose(() => {
-      throw new Error('superseded calibration should not fire');
-    });
-
-    video.currentTime = 101;
-    tracker.calibrateOnNextPose((tel) => confirmations.push(Math.abs(tel.headYaw)));
-
-    // Frame 101 was already decoded when calibration was requested; frame 102 has no face;
-    // frame 103 has a non-finite matrix; frame 103.5 has a short matrix.
-    step(101);
-    step(102, null);
-    const invalid = createTurnedMatrix();
-    invalid[0] = Number.NaN;
-    step(103, invalid);
-    step(103.5, [1, 0, 0, 0]);
-    expect(confirmations).toEqual([]);
-
-    const calibrated = step(104);
-    expect(Math.abs(calibrated.params?.ParamAngleX ?? Number.NaN)).toBe(0);
-    expect(Math.abs(calibrated.telemetry.headYaw)).toBe(0);
-    expect(confirmations).toEqual([0]);
-
-    // Duplicate frame returns calibrated cached telemetry without re-confirming.
-    expect(Math.abs(step(104).telemetry.headYaw)).toBe(0);
-    expect(confirmations).toEqual([0]);
-
-    // Subsequent identity pose is now offset relative to the turned neutral baseline.
-    expect(step(105, createIdentityMatrix()).telemetry.headYaw).not.toBe(0);
-  });
-
-  it('discardCachedFrame and calibrateOnNextPose work on rVFC streams even when currentTime stays frozen', async () => {
-    const tracker = new WebcamFaceTracker();
-    const video = createRvfcVideo();
-    const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-    let nextMatrix: Float32Array | null = createTurnedMatrix();
-    const raw = tracker as unknown as Record<string, unknown>;
-    raw.stream = { getTracks: () => [{ stop() {} }] };
-    raw.landmarker = {
-      detectForVideo: () => createDetectionResult(nextMatrix),
-    };
-
-    await tracker.attachVideo(video as unknown as HTMLVideoElement);
-    raw.running = true;
-
-    // Frame 1 with currentTime permanently frozen at 0.
-    video.emitFrame();
-    const initial = tracker.step(config);
-    expect(initial.telemetry.faceDetected).toBe(true);
-    expect(initial.telemetry.headYaw).not.toBe(0);
-
-    // Discard current rVFC frame and request calibration.
-    tracker.discardCachedFrame();
-    const stale = tracker.step(config);
-    expect(stale.params).toBeNull();
-    expect(stale.telemetry.active).toBe(false);
-
-    const confirmations: TrackingTelemetry[] = [];
-    tracker.calibrateOnNextPose((tel) => confirmations.push(tel));
-
-    // Frame 2 with NaN matrix clears discard gate but must NOT confirm calibration.
-    const bad = createTurnedMatrix();
-    bad[5] = Number.POSITIVE_INFINITY;
-    nextMatrix = bad;
-    video.emitFrame();
-    tracker.step(config);
-    expect(confirmations).toEqual([]);
-
-    // Frame 3 with valid turned matrix (still currentTime === 0!) calibrates cleanly and clears filters.
-    nextMatrix = createTurnedMatrix();
-    video.emitFrame();
-    const calibrated = tracker.step(config);
-    expect(video.currentTime).toBe(0);
-    expect(Math.abs(calibrated.params?.ParamAngleX ?? Number.NaN)).toBe(0);
-    expect(Math.abs(calibrated.telemetry.headYaw)).toBe(0);
-    expect(confirmations).toHaveLength(1);
-    expect(Math.abs(confirmations[0].headYaw)).toBe(0);
-
-    // Frame 4 with identity matrix moves relative to the new neutral baseline.
-    nextMatrix = createIdentityMatrix();
-    video.emitFrame();
-    expect(tracker.step(config).telemetry.headYaw).not.toBe(0);
-
-    tracker.stop();
-  });
-
-  it('stop drops pending calibration and accepts a restarted timeline from 0', () => {
-    const { tracker, raw, video, step } = createTimeCamera();
-    step(100);
-    tracker.discardCachedFrame();
-    tracker.calibrateOnNextPose(() => {
-      throw new Error('stale calibration should be dropped on stop()');
-    });
-    tracker.stop();
-
-    raw.video = video;
-    raw.running = true;
-    expect(step(0).telemetry.faceDetected).toBe(true);
-    expect(step(101).telemetry.faceDetected).toBe(true);
-  });
-
-  it('resumes paused video on visibilitychange and cleans up listeners and landmarker on dispose()', async () => {
-    const doc = createFakeDocument(false);
-    const video = createRvfcVideo(doc);
-    const closeSpy = vi.fn();
-    const trackStopSpy = vi.fn();
-    const tracker = new WebcamFaceTracker();
-    const raw = tracker as unknown as Record<string, unknown>;
-    raw.stream = { getTracks: () => [{ stop: trackStopSpy }] };
-    raw.landmarker = { close: closeSpy, detectForVideo: () => createDetectionResult() };
-
-    await tracker.attachVideo(video as unknown as HTMLVideoElement);
-    raw.running = true;
-    expect(doc.listenerCount('visibilitychange')).toBe(1);
-    expect(video.playCalls).toBe(1);
-
-    // Hidden transition does not call play().
-    video.paused = true;
-    doc.hidden = true;
-    doc.dispatch('visibilitychange');
-    expect(video.playCalls).toBe(1);
-
-    // Returning to foreground resumes a paused video.
-    doc.hidden = false;
-    doc.dispatch('visibilitychange');
-    expect(video.playCalls).toBe(2);
-    expect(video.paused).toBe(false);
-
-    // Already-playing video is not replayed.
-    doc.dispatch('visibilitychange');
-    expect(video.playCalls).toBe(2);
-
-    // Rejected play() on foreground resume is caught without throwing.
-    video.paused = true;
-    video.playImpl = () => Promise.reject(new Error('autoplay blocked'));
-    doc.dispatch('visibilitychange');
-    expect(video.playCalls).toBe(3);
-    await Promise.resolve();
-
-    // dispose() releases landmarker, stops stream tracks, cancels rVFC, and removes visibilitychange.
-    tracker.dispose();
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-    expect(trackStopSpy).toHaveBeenCalledTimes(1);
-    expect(video.pendingCount()).toBe(0);
-    expect(doc.listenerCount('visibilitychange')).toBe(0);
-    expect(raw.landmarker).toBeNull();
-    expect(tracker.isRunning()).toBe(false);
-
-    // Subsequent visibility events no longer touch the detached video.
-    video.paused = true;
-    doc.dispatch('visibilitychange');
-    expect(video.playCalls).toBe(3);
-  });
-
-  it('starts getUserMedia and landmarker initialization concurrently and cleans up on mid-flight stop()', async () => {
-    const tracker = new WebcamFaceTracker();
-    const video = createRvfcVideo();
-    const events: string[] = [];
-
-    let resolveCamera!: (stream: MediaStream) => void;
-    let resolveLandmarker!: () => void;
-    const trackStopSpy = vi.fn();
-
-    const prevMediaDevices = navigator.mediaDevices;
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: {
-        getUserMedia: () => {
-          events.push('getUserMedia:start');
-          return new Promise<MediaStream>((resolve) => {
-            resolveCamera = resolve;
-          });
-        },
-      },
-    });
-
-    const raw = tracker as unknown as Record<string, unknown>;
-    raw.initLandmarker = (session: number) => {
-      events.push(`initLandmarker:start:${session}`);
-      return new Promise<void>((resolve) => {
-        resolveLandmarker = () => {
-          events.push('initLandmarker:done');
-          resolve();
-        };
+      expect(film(tracker, video, turned).telemetry).toMatchObject({
+        active: true,
+        faceDetected: true,
       });
-    };
+    });
 
-    try {
-      const startPromise = tracker.start(video as unknown as HTMLVideoElement);
-      // Both camera acquisition and landmarker initialization have started before either resolves!
-      expect(events).toEqual(['getUserMedia:start', 'initLandmarker:start:1']);
+    it('can discard the first camera frame while the model is still loading', async () => {
+      const download = openPromise();
+      faceModel.download = download.promise;
+      const camera = plugInCamera();
+      const video = new FakeVideo(signal);
+      const tracker = new WebcamFaceTracker();
+      const started = tracker.start(video.element);
+      await vi.waitFor(() => expect(video.play).toHaveBeenCalled());
+      await vi.waitFor(() => expect(camera.track.listenersOf('ended')).toBe(1));
+      video.showFrame();
+      tracker.discardCachedFrame();
+      download.resolve();
+      await started;
 
-      // Cancelling mid-flight via stop() stops late-arriving camera tracks cleanly.
+      expect(tracker.step(config).telemetry.active).toBe(false);
+      expect(film(tracker, video, straight).telemetry.faceDetected).toBe(true);
+    });
+
+    it('calibrates on the first newer frame with a sound pose, for the latest request only', async () => {
+      const { tracker, video } = await startTracking(signal);
+      expect(Math.abs(film(tracker, video, turned).telemetry.headYaw)).toBeGreaterThan(10);
+
+      // The camera has already delivered this frame when the user asks.
+      video.showFrame();
+      const replaced = vi.fn();
+      const confirmed = vi.fn();
+      tracker.calibrateOnNextPose(replaced);
+      tracker.calibrateOnNextPose(confirmed);
+      tracker.step(config);
+
+      const broken = headMatrix({ yaw: 16 });
+      broken[9] = NaN;
+      film(tracker, video, () => noFace);
+      film(tracker, video, () => faceResult(broken));
+      film(tracker, video, () => faceResult([1, 0, 0, 0]));
+      expect(confirmed).not.toHaveBeenCalled();
+
+      const neutral = film(tracker, video, turned);
+      expect(confirmed).toHaveBeenCalledTimes(1);
+      expect(confirmed.mock.calls[0][0].headYaw).toBeCloseTo(0, 9);
+      // Exactly neutral at once, not on its way there from the old angle.
+      for (const param of ['ParamAngleX', 'ParamAngleY', 'ParamBodyPosX'] as const)
+        expect(neutral.params![param]).toBeCloseTo(0, 9);
+
+      expect(tracker.step(config).telemetry.headYaw).toBeCloseTo(0, 9);
+      expect(Math.abs(film(tracker, video, straight).telemetry.headYaw)).toBeGreaterThan(10);
+      expect(confirmed).toHaveBeenCalledTimes(1);
+      expect(replaced).not.toHaveBeenCalled();
+    });
+
+    it('forgets discarded frames and a waiting calibration on stop()', async () => {
+      const { tracker, video } = await startTracking(signal);
+      const confirmed = vi.fn();
+      for (let i = 0; i < 20; i++) film(tracker, video, turned);
+      tracker.discardCachedFrame();
+      tracker.calibrateOnNextPose(confirmed);
       tracker.stop();
-      resolveCamera({
-        getTracks: () => [{ stop: trackStopSpy }],
-        getVideoTracks: () => [{ stop: trackStopSpy, addEventListener() {} }],
-      } as unknown as MediaStream);
-      resolveLandmarker();
-      await startPromise;
 
-      expect(trackStopSpy).toHaveBeenCalledTimes(1);
-      expect(tracker.isRunning()).toBe(false);
-    } finally {
-      Object.defineProperty(navigator, 'mediaDevices', {
-        configurable: true,
-        value: prevMediaDevices,
-      });
-    }
+      // The next session counts its frames from the beginning.
+      video.currentTime = 0;
+      await tracker.start(video.element);
+      expect(film(tracker, video, turned).telemetry.faceDetected).toBe(true);
+      video.currentTime = 100;
+      expect(film(tracker, video, turned).telemetry.faceDetected).toBe(true);
+      expect(confirmed).not.toHaveBeenCalled();
+    });
+
+    it.each([0, 900])(
+      'drops a waiting calibration with the old video when the new one is at %i s',
+      async (secondsInto) => {
+        const { tracker, video } = await startTracking(signal);
+        video.currentTime = 300;
+        film(tracker, video, turned);
+        const forOldVideo = vi.fn();
+        tracker.calibrateOnNextPose(forOldVideo);
+
+        const next = new FakeVideo(signal);
+        next.currentTime = secondsInto;
+        await tracker.attachVideo(next.element);
+        for (let i = 0; i < 3; i++) film(tracker, next, turned);
+        expect(forOldVideo).not.toHaveBeenCalled();
+
+        const forNewVideo = vi.fn();
+        tracker.calibrateOnNextPose(forNewVideo);
+        film(tracker, next, turned);
+        expect(forNewVideo).toHaveBeenCalledTimes(1);
+      }
+    );
+  }
+);
+
+describe('webcam tracker and its video element', () => {
+  it('plays a video again that the browser paused in the background', async () => {
+    const { tracker, video } = await startTracking('frame callback');
+    const page = video.ownerDocument;
+    video.play.mockClear();
+
+    video.paused = true;
+    page.hide();
+    expect(video.play).not.toHaveBeenCalled();
+    page.show();
+    expect(video.play).toHaveBeenCalledTimes(1);
+    expect(video.paused).toBe(false);
+    page.show();
+    expect(video.play).toHaveBeenCalledTimes(1);
+
+    // Vitest fails the run if this rejection is left unhandled.
+    video.paused = true;
+    video.play.mockRejectedValueOnce(new DOMException('gesture needed', 'NotAllowedError'));
+    page.show();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(tracker.isRunning()).toBe(true);
+    tracker.stop();
+  });
+
+  it('releases camera, model, frame callback and page listener on dispose()', async () => {
+    const { camera, tracker, video } = await startTracking('frame callback');
+    const page = video.ownerDocument;
+    expect([video.waiting, page.listenersOf('visibilitychange')]).toEqual([1, 1]);
+
+    tracker.dispose();
+    expect(tracker.isRunning()).toBe(false);
+    expect(camera.track.stop).toHaveBeenCalledTimes(1);
+    expect(faceModel.closed).toBe(1);
+    expect([video.waiting, page.listenersOf('visibilitychange')]).toEqual([0, 0]);
+    expect(video.srcObject).toBeNull();
+
+    video.play.mockClear();
+    video.paused = true;
+    page.show();
+    expect(video.play).not.toHaveBeenCalled();
+
+    // The closed model is not used again.
+    await tracker.start(video.element);
+    expect(faceModel.requested).toBe(2);
+  });
+
+  it('ignores an interrupted play() of an attachment that has been replaced', async () => {
+    const { tracker, video } = await startTracking('frame callback');
+    const first = openPromise();
+    const popup = new FakeVideo('frame callback');
+    popup.play.mockReturnValueOnce(first.promise);
+
+    const interrupted = tracker.attachVideo(popup.element);
+    await tracker.attachVideo(video.element);
+    await tracker.attachVideo(popup.element);
+    first.reject(new DOMException('interrupted by a new load request', 'AbortError'));
+    await expect(interrupted).resolves.toBeUndefined();
+
+    expect(popup.waiting).toBe(1);
+    expect(film(tracker, popup, straight).telemetry.faceDetected).toBe(true);
+  });
+
+  it('does not count a late frame callback of an earlier session', async () => {
+    const { tracker, video } = await startTracking('frame callback');
+    const [late] = video.requests;
+    tracker.stop();
+    await tracker.start(video.element);
+    film(tracker, video, straight);
+    const { length: requested } = video.requests;
+
+    // Some browsers still run a callback that was cancelled in the same tick.
+    late.run();
+    tracker.step(config);
+    expect(faceModel.analysed).toHaveLength(1);
+    expect(video.requests).toHaveLength(requested);
+  });
+});
+
+describe('webcam tracker start', () => {
+  it('asks for the camera and the model together, and gives both back when stopped meanwhile', async () => {
+    const permission = openPromise();
+    const download = openPromise();
+    faceModel.download = download.promise;
+    const camera = plugInCamera(permission.promise);
+    const tracker = new WebcamFaceTracker();
+    const started = tracker.start(new FakeVideo().element);
+    await vi.waitFor(() => expect(faceModel.requested).toBe(1));
+    expect(camera.getUserMedia).toHaveBeenCalledTimes(1);
+
+    tracker.stop();
+    permission.resolve();
+    download.resolve();
+    await started;
+    expect(camera.track.stop).toHaveBeenCalledTimes(1);
+    expect(faceModel.closed).toBe(1);
+    expect(tracker.isRunning()).toBe(false);
+  });
+
+  it('ends at once, and says so once, when the camera is already gone', async () => {
+    const camera = plugInCamera();
+    camera.track.readyState = 'ended';
+    const onEnded = vi.fn();
+    const tracker = new WebcamFaceTracker();
+    await tracker.start(new FakeVideo().element, undefined, onEnded);
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(camera.track.stop).toHaveBeenCalledTimes(1);
+    expect(tracker.isRunning()).toBe(false);
   });
 });

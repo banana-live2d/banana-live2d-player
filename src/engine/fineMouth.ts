@@ -16,9 +16,9 @@ import { evalBezierPath1D } from './bezierWarp.ts';
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
 const unit = (v: number): number => (Number.isFinite(v) ? (v <= 0 ? 0 : v >= 1 ? 1 : v) : 0);
 const clamp02 = (v: number): number => (Number.isFinite(v) ? (v <= 0 ? 0 : v >= 2 ? 2 : v) : 0);
-const smoothstep01 = (edge0: number, edge1: number, x: number): number => {
-  if (!Number.isFinite(x)) return 0;
-  const t = clamp((x - edge0) / (edge1 - edge0 || 1e-6), 0, 1);
+/** 0 on the near side of `from`, 1 past `to`, eased in between; the two may run either way. */
+const smoothstep01 = (from: number, to: number, x: number): number => {
+  const t = unit((x - from) / (to - from || 1e-6));
   return t * t * (3 - 2 * t);
 };
 

@@ -269,39 +269,44 @@ export function mapHead9AxisPointInto(
   out[1] = fy[k00] * w00 + fy[k10] * w10 + fy[k01] * w01 + fy[k11] * w11;
 }
 
-/** Live angle (degrees) and scale of a rotation deformer at head angles, same blend as the grids. */
+/** How much a pose at `at` (-1, 0 or 1 on one axis) counts at angle `v` on that axis. */
+function poseShare(at: number, v: number): number {
+  return at === 0 ? 1 - Math.abs(v) : Math.max(0, at * v);
+}
+
+/**
+ * The angle (out[0], degrees) and scale (out[1]) an old rig's poses give a rotation deformer at a
+ * head angle (`turn`, `tilt`: -1 to 1). A missing pose neither turns nor grows, except a diagonal:
+ * without it the side pose and the up or down pose add up.
+ */
 export function interpolateHead9AxisRotation(
-  gridSet: Head9AxisGridSet,
-  axNorm: number,
-  ayNorm: number,
+  poses: Head9AxisGridSet,
+  turn: number,
+  tilt: number,
   out: Float32Array
 ): void {
-  const pick = (g: Head9AxisGridPose | undefined, scale: boolean) =>
-    g ? (scale ? (g.scale ?? 1) - 1 : (g.angle ?? 0)) : 0;
-  const ax = unitTurn(axNorm);
-  const ay = unitTurn(ayNorm);
-  const tx = Math.abs(ax);
-  const ty = Math.abs(ay);
-  const g0 = gridSet.center;
-  const gx = ax < 0 ? gridSet.left : gridSet.right;
-  const gy = ay < 0 ? gridSet.down : gridSet.up;
-  const gxy =
-    ax < 0
-      ? ay < 0
-        ? gridSet.downLeft
-        : gridSet.upLeft
-      : ay < 0
-        ? gridSet.downRight
-        : gridSet.upRight;
-  for (let s = 0; s < 2; s++) {
-    const isScale = s === 1;
-    const v0 = pick(g0, isScale);
-    const vx = pick(gx, isScale);
-    const vy = pick(gy, isScale);
-    const vxy = gxy ? pick(gxy, isScale) : vx + vy - v0;
-    const v = v0 * (1 - tx) * (1 - ty) + vx * tx * (1 - ty) + vy * (1 - tx) * ty + vxy * tx * ty;
-    out[s] = isScale ? 1 + v : v;
-  }
+  const x = unitTurn(turn);
+  const y = unitTurn(tilt);
+  const angleOf = (key: Head9AxisPoseKey): number => poses[key]?.angle ?? 0;
+  const growthOf = (key: Head9AxisPoseKey): number => (poses[key]?.scale ?? 1) - 1;
+  const mix = (valueOf: (key: Head9AxisPoseKey) => number): number => {
+    let sum = 0;
+    for (const key of HEAD_9_AXIS_POSE_KEYS) {
+      const [atX, atY] = POSE_AT[key];
+      const weight = poseShare(atX, x) * poseShare(atY, y);
+      if (weight === 0) continue;
+      const added =
+        atX !== 0 && atY !== 0 && !poses[key]
+          ? valueOf(atX < 0 ? 'left' : 'right') +
+            valueOf(atY < 0 ? 'down' : 'up') -
+            valueOf('center')
+          : valueOf(key);
+      sum += added * weight;
+    }
+    return sum;
+  };
+  out[0] = mix(angleOf);
+  out[1] = 1 + mix(growthOf);
 }
 
 /** What a rig says about turning its head (rig.json `head9Axis`). */

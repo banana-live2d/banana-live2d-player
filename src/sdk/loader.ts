@@ -61,14 +61,13 @@ export function resolveRigAssetUrl(src: string, rigUrl: string): string {
   return `${dir}${cleanSrc}`;
 }
 
+/** What a cancelled load rejects with: the caller's own reason, or an error named AbortError. */
 function createAbortError(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason;
-  if (typeof DOMException === 'function') {
-    return new DOMException('The operation was aborted.', 'AbortError');
-  }
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
+  const message = 'The operation was aborted.';
+  return typeof DOMException === 'function'
+    ? new DOMException(message, 'AbortError')
+    : Object.assign(new Error(message), { name: 'AbortError' });
 }
 
 /**

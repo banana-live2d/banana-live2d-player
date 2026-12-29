@@ -1,325 +1,168 @@
-import assert from 'node:assert/strict';
-import { test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  DeviceGyroTracker,
   WebcamFaceTracker,
   computeMonotonicVideoTimestampMs,
   createDefaultTrackingConfig,
   isVideoFrameReady,
+  mapWebcamHeadAngles,
 } from '../src/tracking.ts';
+import {
+  FakeVideo,
+  faceModel,
+  faceResult,
+  headMatrix,
+  noFace,
+  plugInCamera,
+} from './helpers/fakeWebcam.ts';
 
-function createIdentityMatrix() {
-  return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -40, 1]);
-}
+vi.mock('@mediapipe/tasks-vision', () => import('./helpers/fakeWebcam.ts'));
 
-function createTurnedMatrix() {
-  const rad = Math.PI / 180;
-  const x = -15 * rad;
-  const y = -20 * rad;
-  const cx = Math.cos(x);
-  const sx = Math.sin(x);
-  const cy = Math.cos(y);
-  const sy = Math.sin(y);
-  return new Float32Array([
-    cy,
-    0,
-    -sy,
-    0,
-    sy * sx,
-    cx,
-    cy * sx,
-    0,
-    sy * cx,
-    -sx,
-    cy * cx,
-    0,
-    0,
-    0,
-    -40,
-    1,
-  ]);
-}
+const config = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
 
-function setTrackerInternals(
-  tracker: WebcamFaceTracker,
-  fields: { running: boolean; video: unknown; landmarker: unknown }
-): void {
-  const raw = tracker as unknown as Record<string, unknown>;
-  raw.running = fields.running;
-  raw.video = fields.video;
-  raw.landmarker = fields.landmarker;
-}
-
-test('isVideoFrameReady rejects unready or zero-dimension video elements', () => {
-  assert.equal(isVideoFrameReady(null), false);
-  assert.equal(isVideoFrameReady({ readyState: 1, videoWidth: 640, videoHeight: 480 }), false);
-  assert.equal(isVideoFrameReady({ readyState: 4, videoWidth: 0, videoHeight: 480 }), false);
-  assert.equal(isVideoFrameReady({ readyState: 4, videoWidth: 640, videoHeight: 0 }), false);
-  assert.equal(
-    isVideoFrameReady({ readyState: 4, videoWidth: Number.NaN, videoHeight: 480 }),
-    false
-  );
-  assert.equal(isVideoFrameReady({ readyState: 2, videoWidth: 640, videoHeight: 480 }), true);
-});
-
-test('computeMonotonicVideoTimestampMs enforces strictly increasing non-negative integer timestamps', () => {
-  assert.equal(computeMonotonicVideoTimestampMs(0, -1), 0);
-  assert.equal(computeMonotonicVideoTimestampMs(-5, -1), 0);
-  assert.equal(computeMonotonicVideoTimestampMs(100.9, -1), 100);
-  assert.equal(computeMonotonicVideoTimestampMs(100.9, 100), 101);
-  assert.equal(computeMonotonicVideoTimestampMs(95.2, 101), 102);
-  assert.equal(computeMonotonicVideoTimestampMs(Number.NaN, 102), 103);
-  assert.equal(computeMonotonicVideoTimestampMs(150.7, 103), 150);
-  assert.equal(computeMonotonicVideoTimestampMs(100, 100.7), 101);
-  assert.equal(computeMonotonicVideoTimestampMs(42.9, Number.NaN), 42);
-});
-
-test('WebcamFaceTracker skips zero-dimension frames without invoking detectForVideo', () => {
+/** A tracker that has been started on a video by its public `start()`. */
+async function startTracking() {
+  const camera = plugInCamera();
+  const video = new FakeVideo();
   const tracker = new WebcamFaceTracker();
-  const cfg = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-  let detectCalls = 0;
-  let videoWidth = 0;
-  let videoHeight = 0;
-
-  setTrackerInternals(tracker, {
-    running: true,
-    video: {
-      readyState: 4,
-      get videoWidth() {
-        return videoWidth;
-      },
-      get videoHeight() {
-        return videoHeight;
-      },
-      currentTime: 1.0,
-    },
-    landmarker: {
-      detectForVideo: () => {
-        detectCalls++;
-        return {
-          faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
-          faceBlendshapes: [{ categories: [] }],
-          facialTransformationMatrixes: [{ rows: 4, columns: 4, data: createIdentityMatrix() }],
-        };
-      },
-    },
-  });
-
-  const skipped = tracker.step(cfg);
-  assert.equal(detectCalls, 0);
-  assert.equal(skipped.params, null);
-  assert.equal(skipped.telemetry.faceDetected, false);
-
-  videoWidth = 640;
-  videoHeight = 480;
-  const ready = tracker.step(cfg);
-  assert.equal(detectCalls, 1);
-  assert.equal(ready.telemetry.faceDetected, true);
-});
-
-test('WebcamFaceTracker enforces monotonic integer timestamps across coarse clocks and restarts', () => {
-  const tracker = new WebcamFaceTracker();
-  const cfg = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-  const seenTimestamps: number[] = [];
-  let fakeNow = 1000.9;
-  const prevNow = performance.now;
-  performance.now = () => fakeNow;
-  try {
-    let videoTime = 0.1;
-    const video = {
-      readyState: 4,
-      videoWidth: 640,
-      videoHeight: 480,
-      get currentTime() {
-        return videoTime;
-      },
-    };
-    const landmarker = {
-      detectForVideo: (_v: unknown, ts: number) => {
-        seenTimestamps.push(ts);
-        return {
-          faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
-          faceBlendshapes: [{ categories: [] }],
-          facialTransformationMatrixes: [{ rows: 4, columns: 4, data: createIdentityMatrix() }],
-        };
-      },
-    };
-
-    setTrackerInternals(tracker, { running: true, video, landmarker });
-    tracker.step(cfg);
-
-    videoTime = 0.2;
-    fakeNow = 1000.95;
-    tracker.step(cfg);
-
-    videoTime = 0.3;
-    fakeNow = 999.1;
-    tracker.step(cfg);
-
-    tracker.stop();
-    setTrackerInternals(tracker, { running: true, video, landmarker });
-    videoTime = 0.4;
-    fakeNow = 1000.0;
-    tracker.step(cfg);
-
-    assert.deepEqual(seenTimestamps, [1000, 1001, 1002, 1003]);
-  } finally {
-    performance.now = prevNow;
-  }
-});
-
-test('WebcamFaceTracker catches detectForVideo exceptions and handles empty inner landmark lists', () => {
-  const tracker = new WebcamFaceTracker();
-  const cfg = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-  let shouldThrow = true;
-  let videoTime = 1.0;
-
-  setTrackerInternals(tracker, {
-    running: true,
-    video: {
-      readyState: 4,
-      videoWidth: 640,
-      videoHeight: 480,
-      get currentTime() {
-        return videoTime;
-      },
-    },
-    landmarker: {
-      detectForVideo: () => {
-        if (shouldThrow) throw new Error('Transient MediaPipe GPU error');
-        return {
-          faceLandmarks: [[]],
-          faceBlendshapes: [],
-          facialTransformationMatrixes: [],
-        };
-      },
-    },
-  });
-
-  const errTick = tracker.step(cfg);
-  assert.equal(errTick.params, null);
-  assert.equal(errTick.telemetry.faceDetected, false);
-
-  shouldThrow = false;
-  videoTime = 1.1;
-  const emptyFresh = tracker.step(cfg);
-  assert.equal(emptyFresh.params, null);
-  assert.equal(emptyFresh.telemetry.faceDetected, false);
-
-  const emptyDup = tracker.step(cfg);
-  assert.equal(emptyDup.params, null);
-  assert.equal(emptyDup.telemetry.faceDetected, false);
-});
-
-test('WebcamFaceTracker keeps duplicate-frame telemetry consistent on wide eyes and face loss', () => {
-  const tracker = new WebcamFaceTracker();
-  const cfg = createDefaultTrackingConfig({ mode: 'webcam', mirror: true });
-  let videoTime = 1.0;
-  let facePresent = true;
-
-  setTrackerInternals(tracker, {
-    running: true,
-    video: {
-      readyState: 4,
-      videoWidth: 640,
-      videoHeight: 480,
-      get currentTime() {
-        return videoTime;
-      },
-    },
-    landmarker: {
-      detectForVideo: () => {
-        if (!facePresent) {
-          return { faceLandmarks: [], faceBlendshapes: [], facialTransformationMatrixes: [] };
-        }
-        return {
-          faceLandmarks: [[{ x: 0.5, y: 0.5, z: 0 }]],
-          faceBlendshapes: [
-            {
-              categories: [
-                { categoryName: 'eyeBlinkLeft', score: 0.05 },
-                { categoryName: 'eyeBlinkRight', score: 0.08 },
-                { categoryName: 'eyeWideLeft', score: 0.9 },
-                { categoryName: 'eyeWideRight', score: 0.9 },
-              ],
-            },
-          ],
-          facialTransformationMatrixes: [{ rows: 4, columns: 4, data: createTurnedMatrix() }],
-        };
-      },
-    },
-  });
-
-  const fresh = tracker.step(cfg);
-  const dup = tracker.step(cfg);
-  assert.equal(fresh.telemetry.eyeBlinkL, 0.05);
-  assert.equal(dup.telemetry.eyeBlinkL, 0.05);
-  assert.equal(dup.telemetry.eyeBlinkR, 0.08);
-  assert.ok(dup.telemetry.eyeBlinkL >= 0 && dup.telemetry.eyeBlinkR >= 0);
-
-  facePresent = false;
-  videoTime = 1.1;
-  const lostFresh = tracker.step(cfg);
-  const lostDup = tracker.step(cfg);
-  assert.equal(lostFresh.params, null);
-  assert.equal(lostFresh.telemetry.faceDetected, false);
-  assert.equal(lostDup.params, null);
-  assert.equal(lostDup.telemetry.faceDetected, false);
-  assert.equal(lostDup.telemetry.headYaw, 0);
-});
-
-test('DeviceGyroTracker cancels pending iOS permission prompts on stop() and concurrent start()', async () => {
-  const prevWindow = globalThis.window;
-  let resolveFirst: ((v: 'granted' | 'denied') => void) | undefined;
-  let callCount = 0;
-
-  const mockWindow = {
-    isSecureContext: true,
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
-    setTimeout: () => 1,
-    clearTimeout: () => undefined,
-    DeviceOrientationEvent: {
-      requestPermission: () => {
-        callCount++;
-        if (callCount === 1) {
-          return new Promise<'granted' | 'denied'>((resolve) => {
-            resolveFirst = resolve;
-          });
-        }
-        return Promise.resolve<'granted' | 'denied'>('granted');
-      },
+  await tracker.start(video.element);
+  return {
+    camera,
+    video,
+    tracker,
+    draw: () => tracker.step(config),
+    drawNewFrame() {
+      video.showFrame();
+      return tracker.step(config);
     },
   };
+}
 
-  Object.defineProperty(globalThis, 'window', {
-    value: mockWindow,
-    configurable: true,
-    writable: true,
+beforeEach(() => faceModel.reset());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('frames handed to the face model', () => {
+  it.each([
+    ['no element', null, false],
+    ['metadata only', { readyState: 1 }, false],
+    ['no width yet', { videoWidth: 0 }, false],
+    ['no height yet', { videoHeight: 0 }, false],
+    ['unknown width', { videoWidth: NaN }, false],
+    ['unknown height', { videoHeight: Infinity }, false],
+    ['current picture', { readyState: 2 }, true],
+    ['buffered ahead', {}, true],
+  ])('readiness with %s', (_name, change, ready) => {
+    const video = change && { readyState: 4, videoWidth: 320, videoHeight: 240, ...change };
+    expect(isVideoFrameReady(video)).toBe(ready);
   });
 
-  try {
-    const tracker = new DeviceGyroTracker();
-    const firstStart = tracker.start();
-    tracker.stop();
-    if (resolveFirst) resolveFirst('granted');
-    const firstRes = await firstStart;
-    assert.deepEqual(firstRes, { ok: false, reason: 'cancelled' });
-    assert.equal(tracker.isRunning(), false);
+  it('waits until the picture has a size', async () => {
+    const { video, drawNewFrame } = await startTracking();
+    Object.assign(video, { videoWidth: 0, videoHeight: 0 });
+    const early = drawNewFrame();
+    expect(faceModel.analysed).toHaveLength(0);
+    expect(early.params).toBeNull();
+    expect(early.telemetry.faceDetected).toBe(false);
 
-    const secondRes = await tracker.start();
-    assert.deepEqual(secondRes, { ok: true });
-    assert.equal(tracker.isRunning(), true);
+    Object.assign(video, { videoWidth: 1280, videoHeight: 720 });
+    expect(drawNewFrame().telemetry.faceDetected).toBe(true);
+    expect(faceModel.analysed).toHaveLength(1);
+  });
+
+  it('makes a whole, rising timestamp from any clock reading', () => {
+    const next = computeMonotonicVideoTimestampMs;
+    // First frame: the clock itself, rounded down and never negative.
+    expect([next(0, -1), next(-3, -1), next(77.8, -1), next(31.6, NaN)]).toEqual([0, 0, 77, 31]);
+    // Later frames: the clock when it moved on, otherwise one more than before.
+    expect(next(250.9, 200)).toBe(250);
+    expect(next(200.9, 200)).toBe(201);
+    expect(next(12, 200)).toBe(201);
+    expect(next(NaN, 200)).toBe(201);
+    expect(next(200, 200.6)).toBe(201);
+  });
+
+  it('keeps timestamps rising over a coarse clock, a clock set back, and a restart', async () => {
+    const { video, tracker, drawNewFrame } = await startTracking();
+    const clock = vi.spyOn(performance, 'now');
+    const drawAt = (ms: number) => {
+      clock.mockReturnValue(ms);
+      drawNewFrame();
+    };
+    drawAt(5000.4);
+    drawAt(5000.6);
+    drawAt(4990);
+    // The model outlives the session, and it refuses a timestamp it has already passed.
     tracker.stop();
-  } finally {
-    if (prevWindow === undefined) {
-      delete (globalThis as Record<string, unknown>).window;
-    } else {
-      Object.defineProperty(globalThis, 'window', {
-        value: prevWindow,
-        configurable: true,
-        writable: true,
-      });
+    await tracker.start(video.element);
+    drawAt(4995);
+    drawAt(6000.2);
+    expect(faceModel.analysed).toEqual([5000, 5001, 5002, 5003, 6000]);
+    expect(faceModel.requested).toBe(1);
+  });
+});
+
+describe('frames without a usable face', () => {
+  it('survives a model error and an empty landmark list, then finds the face again', async () => {
+    const { draw, drawNewFrame } = await startTracking();
+    const expectNoFace = ({ params, telemetry }: ReturnType<typeof draw>) => {
+      expect(params).toBeNull();
+      expect(telemetry).toMatchObject({ active: true, faceDetected: false });
+    };
+    expect(drawNewFrame().params).not.toBeNull();
+
+    faceModel.sees = () => {
+      throw new Error('GPU device lost');
+    };
+    expectNoFace(drawNewFrame());
+    expectNoFace(draw());
+
+    faceModel.sees = () => ({ ...noFace, faceLandmarks: [[]] });
+    expectNoFace(drawNewFrame());
+    expectNoFace(draw());
+
+    faceModel.sees = () => faceResult();
+    expect(drawNewFrame().telemetry.faceDetected).toBe(true);
+  });
+
+  it('repeats the telemetry of the last frame until a new one arrives', async () => {
+    const { draw, drawNewFrame } = await startTracking();
+    // Wide eyes open the lids past 1, which must not turn into a negative blink.
+    const shapes = { eyeBlinkLeft: 0.04, eyeBlinkRight: 0.11, eyeWideLeft: 1, eyeWideRight: 1 };
+    faceModel.sees = () => faceResult(headMatrix({ yaw: 17, pitch: 9 }), shapes);
+    const fresh = drawNewFrame().telemetry;
+    expect(fresh).toMatchObject({ faceDetected: true, eyeBlinkL: 0.04, eyeBlinkR: 0.11 });
+    expect(Math.abs(fresh.headYaw)).toBeGreaterThan(10);
+    expect(draw().telemetry).toEqual(fresh);
+    expect(faceModel.analysed).toHaveLength(1);
+
+    faceModel.sees = () => noFace;
+    for (const lost of [drawNewFrame(), draw()]) {
+      expect(lost.params).toBeNull();
+      expect(lost.telemetry).toMatchObject({ faceDetected: false, headYaw: 0, eyeBlinkR: 0 });
     }
-  }
+  });
+});
+
+describe('head angles', () => {
+  it('measures the short way round when pose and neutral lie on both sides of 180 degrees', () => {
+    const pose = { yaw: -178, pitch: 179, roll: -176 };
+    const neutral = { yaw: 178, pitch: -178, roll: 179 };
+    const direct = mapWebcamHeadAngles(pose, neutral, 1, false);
+    expect(direct.yawDeg).toBeCloseTo(4 * 1.18, 6);
+    expect(direct.pitchDeg).toBeCloseTo(3 * 1.28, 6);
+    expect(direct.rollDeg).toBeCloseTo(-5 * 1.08, 6);
+  });
+
+  it('falls back to normal smoothing when the setting is not a number', async () => {
+    const { video, tracker } = await startTracking();
+    faceModel.sees = () => faceResult(headMatrix({ yaw: 8 }), { jawOpen: 0.4 });
+    for (let i = 0; i < 3; i++) {
+      video.showFrame();
+      const { params } = tracker.step({ ...config, smoothing: NaN });
+      expect(Object.values(params!).filter((value) => !Number.isFinite(value))).toEqual([]);
+      expect(params!.ParamMouthOpenY).toBeGreaterThan(0);
+    }
+  });
 });

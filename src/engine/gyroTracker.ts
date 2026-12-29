@@ -45,9 +45,10 @@ interface DeviceEventWithPermission {
   requestPermission?: () => Promise<'granted' | 'denied'>;
 }
 
+/** NaN and infinities give 0, or `lo` where 0 is out of range. */
 function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
-  return v < lo ? lo : v > hi ? hi : v;
+  const x = Number.isFinite(v) ? v : hi < 0 ? lo : 0;
+  return x < lo ? lo : x > hi ? hi : x;
 }
 
 interface Vec3 {
@@ -103,29 +104,62 @@ function relativeGravityTiltDeg(current: Vec3, origin: Vec3): GyroTiltAngles {
   };
 }
 
-interface GyroTrackerRuntimeState {
+/** What a tracker holds between two resets. Kept beside the class: its members are in the API snapshot. */
+interface GyroSession {
+  /** Unit gravity vector of the neutral posture, and of the latest reading. */
   originGravity: Vec3 | null;
   latestGravity: Vec3 | null;
-  timeoutMs: number;
-  watchdogSession: number;
-  onVisibilityChange: (() => void) | null;
+  /** Undoes everything `start` attached to the page: listeners and the watchdog. */
+  release: (() => void) | null;
 }
 
-const gyroRuntimeStates = new WeakMap<DeviceGyroTracker, GyroTrackerRuntimeState>();
+const gyroSessions = new WeakMap<DeviceGyroTracker, GyroSession>();
 
-function getGyroRuntimeState(tracker: DeviceGyroTracker): GyroTrackerRuntimeState {
-  let state = gyroRuntimeStates.get(tracker);
-  if (!state) {
-    state = {
-      originGravity: null,
-      latestGravity: null,
-      timeoutMs: 1800,
-      watchdogSession: 0,
-      onVisibilityChange: null,
-    };
-    gyroRuntimeStates.set(tracker, state);
+function gyroSessionOf(tracker: DeviceGyroTracker): GyroSession {
+  const existing = gyroSessions.get(tracker);
+  if (existing) return existing;
+  const created: GyroSession = { originGravity: null, latestGravity: null, release: null };
+  gyroSessions.set(tracker, created);
+  return created;
+}
+
+/** Time without a single reading after which the device is taken to have no sensors. */
+const DEFAULT_SENSOR_TIMEOUT_MS = 1800;
+
+/**
+ * Asks for access to one kind of sensor event. The request leaves in the caller's own tick, as
+ * iOS requires; a refusal by throwing or rejecting reads as not granted.
+ */
+async function askSensorAccess(source: DeviceEventWithPermission): Promise<boolean> {
+  try {
+    return (await source.requestPermission?.()) === 'granted';
+  } catch {
+    return false;
   }
-  return state;
+}
+
+/** Adds a listener where the target exists and can take one; returns the call that removes it. */
+function listenTo<E>(
+  target: EventTarget | null | undefined,
+  type: string,
+  handler: (event: E) => void
+): () => void {
+  const listener = handler as unknown as EventListener;
+  target?.addEventListener?.(type, listener);
+  return () => target?.removeEventListener?.(type, listener);
+}
+
+const pageHidden = (): boolean => typeof document !== 'undefined' && document.hidden;
+
+/**
+ * A device vector in the axes of a screen turned by `screenAngleDeg`: x to the right, y down the
+ * screen. An angle that is not a number counts as portrait.
+ */
+function turnToScreen(x: number, y: number, screenAngleDeg: number): { x: number; y: number } {
+  const turn = Number.isFinite(screenAngleDeg) ? (screenAngleDeg * Math.PI) / 180 : 0;
+  const cos = Math.cos(turn);
+  const sin = Math.sin(turn);
+  return { x: x * cos + y * sin, y: y * cos - x * sin };
 }
 
 function softNormalize(value: number, scale: number): number {
@@ -151,16 +185,9 @@ export function projectTiltToScreen(
   rawRollDeg: number,
   screenAngleDeg: number
 ): GyroTiltAngles {
-  const safeAngle = Number.isFinite(screenAngleDeg) ? screenAngleDeg : 0;
-  const rad = (safeAngle * Math.PI) / 180;
-  const cosA = Math.cos(rad);
-  const sinA = Math.sin(rad);
-  // Screen basis in device coordinates for CCW screen rotation angle θ (0=portrait,
-  // 90=landscape-left, 180=upside-down, 270/-90=landscape-right):
-  // e_screenX = (cos θ, -sin θ), e_screenY = (sin θ, cos θ).
-  const pitchDeg = rawPitchDeg * cosA - rawRollDeg * sinA;
-  const rollDeg = rawRollDeg * cosA + rawPitchDeg * sinA;
-  return { pitchDeg, rollDeg };
+  // Rolling moves the view along the screen's x axis, pitching along its y axis.
+  const screen = turnToScreen(rawRollDeg, rawPitchDeg, screenAngleDeg);
+  return { pitchDeg: screen.y, rollDeg: screen.x };
 }
 
 /**
@@ -200,14 +227,8 @@ export function projectAccelToScreen(
   ay: number,
   screenAngleDeg: number
 ): { x: number; y: number } {
-  const safeAngle = Number.isFinite(screenAngleDeg) ? screenAngleDeg : 0;
-  const rad = (safeAngle * Math.PI) / 180;
-  const cosA = Math.cos(rad);
-  const sinA = Math.sin(rad);
-  return {
-    x: ax * cosA - ay * sinA,
-    y: -(ay * cosA + ax * sinA),
-  };
+  // The device's y axis points up, the screen's down.
+  return turnToScreen(ax, -ay, screenAngleDeg);
 }
 
 /**
@@ -337,125 +358,70 @@ export class DeviceGyroTracker {
       return { ok: false, reason: 'unsupported' };
     }
 
-    // Invalidate any prior session or pending permission request synchronously
-    // so iOS 13+ requestPermission() still executes inside the user gesture tick.
-    this.detachAndReset();
-    const session = ++this.sessionSeq;
+    // Ends the previous session, a permission prompt still open included.
+    this.stop();
+    const session = this.sessionSeq;
 
-    // Request iOS 13+ permissions synchronously within the user gesture tick
-    const permissionChecks: Array<Promise<'granted' | 'denied'>> = [];
-    if (typeof OrientationCtor?.requestPermission === 'function') {
-      try {
-        permissionChecks.push(OrientationCtor.requestPermission());
-      } catch (err) {
-        permissionChecks.push(Promise.reject(err));
-      }
-    }
-    if (typeof MotionCtor?.requestPermission === 'function') {
-      try {
-        permissionChecks.push(MotionCtor.requestPermission());
-      } catch (err) {
-        permissionChecks.push(Promise.reject(err));
-      }
-    }
-
-    if (permissionChecks.length > 0) {
-      const results = await Promise.allSettled(permissionChecks);
-      if (session !== this.sessionSeq) {
-        return { ok: false, reason: 'cancelled' };
-      }
-      const anyGranted = results.some((r) => r.status === 'fulfilled' && r.value === 'granted');
-      if (!anyGranted) {
-        return { ok: false, reason: 'denied' };
-      }
+    // No await before this point: iOS shows the prompt only in the tick of the user's tap.
+    const requests = [OrientationCtor, MotionCtor].flatMap((source) =>
+      typeof source?.requestPermission === 'function' ? [askSensorAccess(source)] : []
+    );
+    if (requests.length > 0) {
+      const granted = await Promise.all(requests);
+      if (session !== this.sessionSeq) return { ok: false, reason: 'cancelled' };
+      // Either kind of event is enough to follow the tilt.
+      if (!granted.includes(true)) return { ok: false, reason: 'denied' };
     }
 
     this.running = true;
     this.onUnavailableCb = callbacks?.onUnavailable ?? null;
     this.onFirstReadingCb = callbacks?.onFirstReading ?? null;
 
-    window.addEventListener('deviceorientation', this.handleOrientation);
-    window.addEventListener('devicemotion', this.handleMotion);
-    window.addEventListener('orientationchange', this.handleScreenOrientationChange);
-    window.screen?.orientation?.addEventListener?.('change', this.handleScreenOrientationChange);
-
-    const state = getGyroRuntimeState(this);
-    const timeoutMs = callbacks?.timeoutMs ?? 1800;
-    state.timeoutMs = timeoutMs;
-    state.watchdogSession = session;
-
-    const armWatchdog = () => {
-      if (this.watchdogTimer !== null && typeof window !== 'undefined') {
-        window.clearTimeout?.(this.watchdogTimer);
-        this.watchdogTimer = null;
-      }
-      if (!this.running || this.hasReading || this.sessionSeq !== session) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
-      this.watchdogTimer = window.setTimeout(() => {
-        if (
-          this.running &&
-          !this.hasReading &&
-          this.sessionSeq === session &&
-          !(typeof document !== 'undefined' && document.hidden)
-        ) {
-          const cb = this.onUnavailableCb;
-          this.stop();
-          cb?.();
-        }
+    const view = window;
+    const timeoutMs = callbacks?.timeoutMs ?? DEFAULT_SENSOR_TIMEOUT_MS;
+    const awaitingReading = () => this.running && !this.hasReading && this.sessionSeq === session;
+    const dropTimer = () => {
+      if (this.watchdogTimer === null) return;
+      view.clearTimeout?.(this.watchdogTimer);
+      this.watchdogTimer = null;
+    };
+    // A hidden page gets no sensor events, so only visible time counts, from zero on each return.
+    const restartWatchdog = () => {
+      if (!awaitingReading()) return;
+      dropTimer();
+      if (pageHidden()) return;
+      this.watchdogTimer = view.setTimeout(() => {
+        if (!awaitingReading() || pageHidden()) return;
+        const reportUnavailable = this.onUnavailableCb;
+        this.stop();
+        reportUnavailable?.();
       }, timeoutMs);
     };
 
-    const onVisibilityChange = () => {
-      if (!this.running || this.hasReading || this.sessionSeq !== session) return;
-      if (typeof document !== 'undefined' && document.hidden) {
-        if (this.watchdogTimer !== null && typeof window !== 'undefined') {
-          window.clearTimeout?.(this.watchdogTimer);
-          this.watchdogTimer = null;
-        }
-      } else {
-        armWatchdog();
-      }
-    };
-    state.onVisibilityChange = onVisibilityChange;
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
-
-    armWatchdog();
+    const page = typeof document === 'undefined' ? null : document;
+    const undo = [
+      listenTo(view, 'deviceorientation', this.handleOrientation),
+      listenTo(view, 'devicemotion', this.handleMotion),
+      listenTo(view, 'orientationchange', this.handleScreenOrientationChange),
+      listenTo(view.screen?.orientation, 'change', this.handleScreenOrientationChange),
+      listenTo(page, 'visibilitychange', restartWatchdog),
+      dropTimer,
+    ];
+    gyroSessionOf(this).release = () => undo.forEach((step) => step());
+    restartWatchdog();
 
     return { ok: true };
   }
 
   public stop(): void {
-    this.sessionSeq += 1;
+    this.sessionSeq++;
     this.detachAndReset();
   }
 
+  /** Lets go of the page and forgets every reading, so the next start calibrates afresh. */
   private detachAndReset(): void {
-    const state = getGyroRuntimeState(this);
-    if (
-      state.onVisibilityChange &&
-      typeof document !== 'undefined' &&
-      typeof document.removeEventListener === 'function'
-    ) {
-      document.removeEventListener('visibilitychange', state.onVisibilityChange);
-    }
-    state.onVisibilityChange = null;
-    state.originGravity = null;
-    state.latestGravity = null;
-    if (this.watchdogTimer !== null && typeof window !== 'undefined') {
-      window.clearTimeout?.(this.watchdogTimer);
-      this.watchdogTimer = null;
-    }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener?.('deviceorientation', this.handleOrientation);
-      window.removeEventListener?.('devicemotion', this.handleMotion);
-      window.removeEventListener?.('orientationchange', this.handleScreenOrientationChange);
-      window.screen?.orientation?.removeEventListener?.(
-        'change',
-        this.handleScreenOrientationChange
-      );
-    }
+    gyroSessions.get(this)?.release?.();
+    gyroSessions.delete(this);
     this.running = false;
     this.orientationSeen = false;
     this.hasReading = false;
@@ -476,7 +442,7 @@ export class DeviceGyroTracker {
   }
 
   public calibrateNeutral(): void {
-    const state = getGyroRuntimeState(this);
+    const state = gyroSessionOf(this);
     if (this.hasReading) {
       this.originPitch = this.latestRawPitch;
       this.originRoll = this.latestRawRoll;
@@ -520,7 +486,7 @@ export class DeviceGyroTracker {
 
   private applyRawOrientation(pitchDeg: number, rollDeg: number): void {
     const session = this.sessionSeq;
-    const state = getGyroRuntimeState(this);
+    const state = gyroSessionOf(this);
     const currentGravity = gravityFromEulerDeg(pitchDeg, rollDeg);
 
     this.latestRawPitch = pitchDeg;
@@ -613,7 +579,7 @@ export class DeviceGyroTracker {
         const mag = Math.hypot(g.x, g.y, g.z);
         if (mag >= 1.0) {
           const session = this.sessionSeq;
-          const state = getGyroRuntimeState(this);
+          const state = gyroSessionOf(this);
           const currentGravity: Vec3 = { x: g.x / mag, y: -g.y / mag, z: g.z / mag };
           const tilt = computeGravityTiltFromAccel(g.x, g.y, g.z);
           if (tilt) {
@@ -650,7 +616,7 @@ export class DeviceGyroTracker {
 
   private handleScreenOrientationChange = (): void => {
     if (!this.running) return;
-    getGyroRuntimeState(this).originGravity = null;
+    gyroSessionOf(this).originGravity = null;
     this.originPitch = null;
     this.originRoll = null;
     this.prevGravX = null;

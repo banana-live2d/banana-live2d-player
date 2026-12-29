@@ -1,4 +1,4 @@
-import type { FaceLandmarker } from '@mediapipe/tasks-vision';
+import type { FaceLandmarker, FaceLandmarkerResult } from '@mediapipe/tasks-vision';
 import type {
   FaceTrackingConfig,
   ParamId,
@@ -41,11 +41,14 @@ export interface WebcamFaceTrackerOptions {
 
 const DEFAULT_WEBCAM_DEPTH_Z = -40;
 
+/** `v` within [lo, hi]. NaN and infinities give 0, or `lo` where 0 is out of range. */
 function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo <= 0 && hi >= 0 ? 0 : lo;
-  const clamped = Math.max(lo, Math.min(hi, v));
-  return clamped === 0 ? 0 : clamped;
+  if (!Number.isFinite(v)) return lo > 0 || hi < 0 ? lo : 0;
+  // Adding 0 turns -0 into 0.
+  return Math.min(hi, Math.max(lo, v)) + 0;
 }
+
+const finiteOrUndefined = (v: number): number | undefined => (Number.isFinite(v) ? v : undefined);
 
 interface FaceTrackerRuntimeState {
   attachSeq: number;
@@ -202,33 +205,34 @@ function createIdleTelemetry(active: boolean, fps: number, cameraFps?: number): 
   };
 }
 
+function idleResult(
+  active: boolean,
+  fps: number,
+  cameraFps?: number
+): { params: null; telemetry: TrackingTelemetry } {
+  return { params: null, telemetry: createIdleTelemetry(active, fps, cameraFps) };
+}
+
 /**
- * Checks whether an HTMLVideoElement has decoded a non-empty frame that can be
- * safely passed to MediaPipe `detectForVideo()`.
+ * Whether the element holds a picture MediaPipe can take. Right after a stream is attached,
+ * browsers may report a decoded frame of size 0, on which detection fails.
  */
 export function isVideoFrameReady(
   video: Pick<HTMLVideoElement, 'readyState' | 'videoWidth' | 'videoHeight'> | null | undefined
 ): boolean {
-  if (!video || video.readyState < 2) return false;
-  return (
-    Number.isFinite(video.videoWidth) &&
-    Number.isFinite(video.videoHeight) &&
-    video.videoWidth > 0 &&
-    video.videoHeight > 0
-  );
+  if (!video || !(video.readyState >= 2)) return false;
+  return [video.videoWidth, video.videoHeight].every((side) => Number.isFinite(side) && side > 0);
 }
 
 /**
- * Computes a strictly increasing non-negative integer millisecond timestamp for
- * MediaPipe VIDEO-mode `detectForVideo()`, protecting against coarse clocks
- * (Firefox/Safari 1-2ms quantization) and reused landmarker instances across restarts.
+ * Timestamp for the next detection, in whole milliseconds. MediaPipe wants them to rise strictly
+ * over the life of a landmarker, while browser clocks are coarse and can repeat. A negative or
+ * non-finite `lastTimestampMs` means there was no detection yet.
  */
 export function computeMonotonicVideoTimestampMs(nowMs: number, lastTimestampMs: number): number {
-  const raw = Number.isFinite(nowMs) ? Math.floor(nowMs) : 0;
-  if (!Number.isFinite(lastTimestampMs) || lastTimestampMs < 0) {
-    return Math.max(0, raw);
-  }
-  return Math.max(raw, Math.floor(lastTimestampMs) + 1);
+  const hasLast = Number.isFinite(lastTimestampMs) && lastTimestampMs >= 0;
+  const earliest = hasLast ? Math.floor(lastTimestampMs) + 1 : 0;
+  return Number.isFinite(nowMs) ? Math.max(earliest, Math.floor(nowMs)) : earliest;
 }
 
 const WEBCAM_HEAD_SPEC = Object.freeze({
@@ -307,6 +311,26 @@ export function matrixToEulerDeg(m: Float32Array | number[]): {
     yaw: yawRad * RAD_TO_DEG,
     pitch: pitchRad * RAD_TO_DEG,
     roll: rollRad * RAD_TO_DEG,
+  };
+}
+
+/** What a pose matrix really tells: a part that is not finite, or a depth of 0, is left out. */
+function readMatrixPose(m: Float32Array | number[]): {
+  yaw?: number;
+  pitch?: number;
+  roll?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+} {
+  const angles = matrixToEulerDeg(m);
+  return {
+    yaw: finiteOrUndefined(angles.yaw),
+    pitch: finiteOrUndefined(angles.pitch),
+    roll: finiteOrUndefined(angles.roll),
+    x: finiteOrUndefined(m[12]),
+    y: finiteOrUndefined(m[13]),
+    z: finiteOrUndefined(m[14]) || undefined,
   };
 }
 
@@ -693,13 +717,10 @@ export class WebcamFaceTracker {
     }
 
     const stream = this.stream;
-    if (!stream || videoEl.srcObject === stream) {
-      if (stream && videoEl.srcObject === stream) {
-        this.attachVisibilityListener(videoEl);
-        if (this.videoFrameVideo !== videoEl) {
-          this.startVideoFrameWatcher(videoEl);
-        }
-      }
+    if (!stream) return;
+    if (videoEl.srcObject === stream) {
+      this.attachVisibilityListener(videoEl);
+      if (this.videoFrameVideo !== videoEl) this.startVideoFrameWatcher(videoEl);
       return;
     }
     this.clearVideoFrameWatcher();
@@ -720,7 +741,10 @@ export class WebcamFaceTracker {
     }
   }
 
+  /** Forgets the detection. Filters and calibration stay: a face that comes back carries on from them. */
   private clearPose(): void {
+    this.latestLandmarks = [];
+    this.lastTelemetry = null;
     this.smoothed = {};
     const state = getFaceTrackerRuntimeState(this);
     state.shown = {};
@@ -731,10 +755,8 @@ export class WebcamFaceTracker {
   }
 
   private clearFrameHistory(): void {
-    this.latestLandmarks = [];
-    this.lastTelemetry = null;
-    this.filters.clear();
     this.clearPose();
+    this.filters.clear();
     this.hasPoseSample = false;
     this.frameCounter = 0;
     this.currentFps = 0;
@@ -797,6 +819,7 @@ export class WebcamFaceTracker {
     this.clearFrameHistory();
     this.lastRawPose.posZ = undefined;
     if (this.posZAutoSeeded) {
+      // The user may sit elsewhere next time; a depth they calibrated themselves stays.
       this.calibration.posZ = undefined;
       this.posZAutoSeeded = false;
     }
@@ -919,9 +942,7 @@ export class WebcamFaceTracker {
   public calibrateNeutral(): void {
     if (!this.hasPoseSample) return;
     this.calibration = { ...this.lastRawPose };
-    if (this.lastRawPose.posZ !== undefined) {
-      this.posZAutoSeeded = false;
-    }
+    if (this.calibration.posZ !== undefined) this.posZAutoSeeded = false;
   }
 
   public getLandmarks(): Array<{ x: number; y: number; z: number }> {
@@ -940,46 +961,33 @@ export class WebcamFaceTracker {
     config: FaceTrackingConfig,
     options?: { petEyeCompensation?: boolean }
   ): { params: Partial<ParamValues> | null; telemetry: TrackingTelemetry } {
-    if (this.discardedFrameSeq >= 0 || this.discardedThrough >= 0) {
-      if (!this.running || !this.video || !isVideoFrameReady(this.video)) {
-        return { params: null, telemetry: createIdleTelemetry(false, 0) };
-      }
-      const usesWatcher = this.videoFrameVideo === this.video;
-      if (this.discardedFrameSeq >= 0) {
-        if (usesWatcher && this.videoFrameSeq <= this.discardedFrameSeq) {
-          return { params: null, telemetry: createIdleTelemetry(false, 0) };
-        }
-        if (!usesWatcher) {
-          const time = this.video.currentTime;
-          if (!Number.isFinite(time) || time <= this.lastVideoTime) {
-            return { params: null, telemetry: createIdleTelemetry(false, 0) };
-          }
-        }
-      } else if (usesWatcher) {
-        if (this.videoFrameSeq <= Math.max(0, this.lastVideoFrameSeq)) {
-          return { params: null, telemetry: createIdleTelemetry(false, 0) };
-        }
-      } else {
-        const time = this.video.currentTime;
-        if (!Number.isFinite(time) || time <= this.discardedThrough) {
-          return { params: null, telemetry: createIdleTelemetry(false, 0) };
-        }
-      }
+    const discardedByCount = this.discardedFrameSeq >= 0;
+    if (discardedByCount || this.discardedThrough >= 0) {
+      const video = this.video;
+      if (!this.running || !video || !isVideoFrameReady(video)) return idleResult(false, 0);
+      // The frame watcher can start or fail after the frame was discarded; then the picture that
+      // was looked at last stands in for the discarded one.
+      const [shown, seen] =
+        this.videoFrameVideo === video
+          ? [
+              this.videoFrameSeq,
+              discardedByCount ? this.discardedFrameSeq : Math.max(0, this.lastVideoFrameSeq),
+            ]
+          : [video.currentTime, discardedByCount ? this.lastVideoTime : this.discardedThrough];
+      if (!Number.isFinite(shown) || shown <= seen) return idleResult(false, 0);
+
       this.discardedFrameSeq = -1;
       this.discardedThrough = -1;
+      // The wait must not lower the measured detection rate.
       this.fpsTimestamp = performance.now();
     }
 
     if (!this.running || !this.video || !this.landmarker || !isVideoFrameReady(this.video)) {
+      // The next ready picture counts as new even at the same video time.
       this.lastVideoTime = -1;
       this.lastVideoFrameSeq = -1;
-      this.latestLandmarks = [];
-      this.lastTelemetry = null;
       this.clearPose();
-      return {
-        params: null,
-        telemetry: createIdleTelemetry(this.running, this.running ? this.currentFps : 0),
-      };
+      return idleResult(this.running, this.running ? this.currentFps : 0);
     }
 
     const now = performance.now();
@@ -991,12 +999,8 @@ export class WebcamFaceTracker {
       ? this.videoFrameSeq !== this.lastVideoFrameSeq
       : this.video.currentTime !== this.lastVideoTime;
     if (!hasNewVideoFrame) {
-      if (this.latestLandmarks.length === 0 || !this.lastTelemetry) {
-        return {
-          params: null,
-          telemetry: createIdleTelemetry(true, this.currentFps, this.readCameraFps()),
-        };
-      }
+      if (!this.lastTelemetry || this.latestLandmarks.length === 0)
+        return idleResult(true, this.currentFps, this.readCameraFps());
       return {
         params: Object.keys(this.smoothed).length ? stepBlend(blend, this.smoothed, now) : null,
         telemetry: {
@@ -1013,20 +1017,16 @@ export class WebcamFaceTracker {
     this.lastVideoTime = this.video.currentTime;
     this.lastVideoFrameSeq = this.videoFrameSeq;
 
-    const detectTimestampMs = computeMonotonicVideoTimestampMs(now, this.lastDetectTimestampMs);
-    this.lastDetectTimestampMs = detectTimestampMs;
-
-    let result: ReturnType<FaceLandmarker['detectForVideo']>;
+    // Stored before the call: a timestamp is used up even when the detection fails.
+    const timestamp = computeMonotonicVideoTimestampMs(now, this.lastDetectTimestampMs);
+    this.lastDetectTimestampMs = timestamp;
+    let result: Partial<FaceLandmarkerResult> | undefined;
     try {
-      result = this.landmarker.detectForVideo(this.video, detectTimestampMs);
+      result = this.landmarker.detectForVideo(this.video, timestamp);
     } catch {
-      this.latestLandmarks = [];
-      this.lastTelemetry = null;
+      // Short GPU trouble; the next picture tries again.
       this.clearPose();
-      return {
-        params: null,
-        telemetry: createIdleTelemetry(true, this.currentFps, this.readCameraFps()),
-      };
+      return idleResult(true, this.currentFps, this.readCameraFps());
     }
 
     this.frameCounter++;
@@ -1036,21 +1036,12 @@ export class WebcamFaceTracker {
       this.fpsTimestamp = now;
     }
 
-    const hasFace = Boolean(
-      Array.isArray(result?.faceLandmarks?.[0]) && result.faceLandmarks[0].length > 0
-    );
-
-    if (!hasFace) {
-      this.latestLandmarks = [];
-      this.lastTelemetry = null;
+    const landmarks = result?.faceLandmarks?.[0];
+    if (!result || !landmarks?.length) {
       this.clearPose();
-      return {
-        params: null,
-        telemetry: createIdleTelemetry(true, this.currentFps, this.readCameraFps()),
-      };
+      return idleResult(true, this.currentFps, this.readCameraFps());
     }
-
-    this.latestLandmarks = result.faceLandmarks[0];
+    this.latestLandmarks = landmarks;
 
     const bs: Record<string, number> = {};
     if (result.faceBlendshapes && result.faceBlendshapes[0]) {
@@ -1059,36 +1050,28 @@ export class WebcamFaceTracker {
       }
     }
 
-    let rawYaw = 0;
-    let rawPitch = 0;
-    let rawRoll = 0;
-    let rawPosX = this.calibration.posX ?? 0;
-    let rawPosY = this.calibration.posY ?? 0;
-    let rawPosZ: number | undefined = this.calibration.posZ;
-    if (result.facialTransformationMatrixes && result.facialTransformationMatrixes[0]) {
-      const mat = result.facialTransformationMatrixes[0].data;
-      if (mat && mat.length >= 16) {
-        const euler = matrixToEulerDeg(mat);
-        if (Number.isFinite(euler.yaw)) rawYaw = euler.yaw;
-        if (Number.isFinite(euler.pitch)) rawPitch = euler.pitch;
-        if (Number.isFinite(euler.roll)) rawRoll = euler.roll;
-        const trans = matrixToTranslation(mat);
-        if (Number.isFinite(mat[12])) rawPosX = trans.x;
-        if (Number.isFinite(mat[13])) rawPosY = trans.y;
-        if (Number.isFinite(mat[14]) && mat[14] !== 0) {
-          rawPosZ = trans.z;
-          const state = getFaceTrackerRuntimeState(this);
-          const aspect = this.video.videoWidth / this.video.videoHeight;
-          if (state.poseAspect > 0 && Math.abs(aspect / state.poseAspect - 1) > 0.02) {
-            this.rebasePosition({ x: rawPosX, y: rawPosY, z: trans.z });
-          }
-          state.poseAspect = aspect;
-          // Auto-baseline initial seating depth on the first valid matrix frame so startup stays neutral at 0.
-          if (this.calibration.posZ === undefined) {
-            this.calibration.posZ = rawPosZ;
-            this.posZAutoSeeded = true;
-          }
-        }
+    // Whatever the matrix does not tell stays neutral.
+    const matrix = result.facialTransformationMatrixes?.[0]?.data;
+    const seen = matrix && matrix.length >= 16 ? readMatrixPose(matrix) : undefined;
+    const rawYaw = seen?.yaw ?? 0;
+    const rawPitch = seen?.pitch ?? 0;
+    const rawRoll = seen?.roll ?? 0;
+    const rawPosX = seen?.x ?? this.calibration.posX ?? 0;
+    const rawPosY = seen?.y ?? this.calibration.posY ?? 0;
+    const rawPosZ = seen?.z ?? this.calibration.posZ;
+
+    if (seen?.z !== undefined) {
+      const state = getFaceTrackerRuntimeState(this);
+      const aspect = this.video.videoWidth / this.video.videoHeight;
+      if (state.poseAspect > 0 && Math.abs(aspect / state.poseAspect - 1) > 0.02) {
+        this.rebasePosition({ x: rawPosX, y: rawPosY, z: seen.z });
+      }
+      state.poseAspect = aspect;
+
+      // The first distance seen counts as neutral, or the body would jump to it.
+      if (this.calibration.posZ === undefined) {
+        this.calibration.posZ = seen.z;
+        this.posZAutoSeeded = true;
       }
     }
 
@@ -1153,7 +1136,6 @@ export class WebcamFaceTracker {
     // Apply the baseline before mapping this frame, including the cached result
     // returned if the camera stalls again immediately after calibration.
     const pending = this.pendingCalibration;
-    const matrix = result.facialTransformationMatrixes?.[0]?.data;
     const isFreshForCalibration =
       pending !== null &&
       (pending.mode === 'rvfc'
