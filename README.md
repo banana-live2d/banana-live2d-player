@@ -139,6 +139,9 @@ const tracker = new WebcamFaceTracker({
   // Optional: override default MediaPipe CDN paths for self-hosting
   // wasmPath: '/mediapipe/wasm',
   // modelAssetPath: '/mediapipe/face_landmarker.task',
+  // Optional: called on every start(), for example to open the camera the user picked
+  // getUserMedia: ({ video, ...rest }) =>
+  //   navigator.mediaDevices.getUserMedia({ ...rest, video: { ...video, deviceId: { exact: cameraId } } }),
 })
 
 // Camera rate: 30 captures at 30 FPS; 60 and 0 (unlimited, the default) at 60 FPS where supported.

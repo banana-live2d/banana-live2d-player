@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   WebcamFaceTracker,
   createDefaultTrackingConfig,
+  type WebcamFaceTrackerOptions,
   type WebcamFpsLimit,
 } from '../src/sdk/tracking.ts';
 
@@ -67,8 +68,8 @@ function createVideo() {
   };
 }
 
-function createTracker() {
-  const tracker = new WebcamFaceTracker();
+function createTracker(options?: WebcamFaceTrackerOptions) {
+  const tracker = new WebcamFaceTracker(options);
   Object.assign(tracker, {
     landmarker: { detectForVideo: () => ({ faceLandmarks: [] }), close() {} },
   });
@@ -80,6 +81,36 @@ const config = createDefaultTrackingConfig({ mode: 'webcam' });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('webcam getUserMedia option', () => {
+  it('opens the camera through the option on every start and still raises the frame rate', async () => {
+    const camera = createCamera();
+    let deviceId = 'front';
+    const tracker = createTracker({
+      getUserMedia: ({ video, ...rest }) =>
+        navigator.mediaDevices.getUserMedia({
+          ...rest,
+          video: { ...(video as MediaTrackConstraints), deviceId: { exact: deviceId } },
+        }),
+    });
+    await tracker.start(asElement(createVideo()));
+    deviceId = 'desk';
+    await tracker.start(asElement(createVideo()));
+
+    expect(camera.opened.map((c) => c.deviceId)).toEqual([{ exact: 'front' }, { exact: 'desk' }]);
+    expect(camera.opened.map((c) => c.frameRate)).toEqual([{ ideal: 30 }, { ideal: 30 }]);
+    expect(camera.applied.map((c) => c.frameRate)).toEqual([{ ideal: 60 }, { ideal: 60 }]);
+    expect(tracker.isRunning()).toBe(true);
+    tracker.stop();
+  });
+
+  it('rejects and stays stopped when the option rejects', async () => {
+    const missing = new DOMException('missing', 'OverconstrainedError');
+    const tracker = createTracker({ getUserMedia: () => Promise.reject(missing) });
+    await expect(tracker.start(asElement(createVideo()))).rejects.toBe(missing);
+    expect(tracker.isRunning()).toBe(false);
+  });
 });
 
 describe('webcam capture frame rate', () => {

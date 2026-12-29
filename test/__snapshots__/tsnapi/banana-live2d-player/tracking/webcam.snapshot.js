@@ -33,6 +33,7 @@ export class WebcamFaceTracker {
   latestLandmarks
   hasPoseSample
   posZAutoSeeded
+  getUserMediaImpl
   constructor(_) {}
   async initLandmarker(_) {}
   async start(_, _, _) {}
