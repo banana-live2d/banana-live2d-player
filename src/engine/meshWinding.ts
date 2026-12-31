@@ -78,7 +78,8 @@ function triangleLimit(
   const uy = p[b + 1] - p[a + 1];
   const vx = p[c] - p[a];
   const vy = p[c + 1] - p[a + 1];
-  const margin = 0.9 * (ux * vy - uy * vx);
+  const referenceArea = ux * vy - uy * vx;
+  const margin = 0.9 * referenceArea;
   // A fold already present in the reference pose cannot be repaired by reducing this blend.
   if (margin <= 0) return limit;
   const dux = target[b] - target[a] - ux;
@@ -91,11 +92,20 @@ function triangleLimit(
   const interiorMin = linear < 0 && linear + 2 * quadratic * limit > 0;
   if (!interiorMin && margin + limit * (linear + limit * quadratic) >= 0) return limit;
   const discriminant = linear * linear - 4 * quadratic * margin;
-  const root = Math.sqrt(Math.max(0, discriminant));
+  if (discriminant < 0) {
+    // No crossing. Release the tangent limit continuously between the 10% floor
+    // and the 20% near-fold threshold used by hasGridFold.
+    const clearance = -discriminant / (4 * quadratic);
+    const band = 0.1 * referenceArea;
+    if (clearance >= band) return limit;
+    const tangent = (2 * margin) / -linear;
+    return Math.min(limit, tangent + (1 - tangent) * (clearance / band));
+  }
+  const root = Math.sqrt(discriminant);
   // First positive root, avoiding catastrophic cancellation in both sign regimes:
   // when linear > 0 and quadratic < 0, use the standard form (linear + root) / (-2 * quadratic);
   // otherwise use the Citardauq form (2 * margin) / (root - linear), which also covers linear === 0
-  // and quadratic === 0. Extend continuously when the minimum just clears the floor.
+  // and quadratic === 0.
   const firstPositiveRoot =
     linear > 0 && quadratic < 0
       ? (linear + root) / (-2 * quadratic)
