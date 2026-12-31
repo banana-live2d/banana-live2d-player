@@ -450,6 +450,22 @@ describe('jaw coupling, FACE_EXTRA default Bezier parity, and below-chin taper',
 describe('meshWinding pure math', () => {
   const square = Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1);
 
+  it('allows a quarter turn whose interpolated triangles retain at least half their area', () => {
+    // The signed area ratio is (1 - t)^2 + t^2, so the interior minimum is safe.
+    const quarterTurn = Float32Array.of(1, 0, 1, 1, 0, 0, 0, 1);
+    expect(limitGridBlend(square, quarterTurn, 1, 1)).toBe(1);
+  });
+
+  it('releases a tangential area limit continuously as the minimum clears the floor', () => {
+    const rest = square.map((v) => 5 * v);
+    // At y = 3 the area is (5 - 9t)^2 + (3t)^2, touching 10% at t = 1/2.
+    const weight = (y: number) =>
+      limitGridBlend(rest, Float32Array.of(0, 0, -4, y, -y, -4, -4 - y, y - 4), 1, 1);
+    expect(weight(3)).toBeCloseTo(0.5, 6);
+    expect(weight(3.00001)).toBeCloseTo(weight(3), 3);
+    expect(weight(3.5)).toBeGreaterThan(weight(3));
+  });
+
   it('prevents inverted triangles via Citardauq root & local area-gradient relaxation without disturbing pre-existing folds', () => {
     expect(
       limitGridBlend(
